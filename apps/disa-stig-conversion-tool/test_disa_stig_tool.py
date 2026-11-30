@@ -1688,7 +1688,7 @@ class LoggingTests(TempDirTest):
         self.assertIn("run end: exit code 1;", lines[-1])
 
     def test_version_constant(self):
-        self.assertEqual(tool.TOOL_VERSION, "2.2.0")
+        self.assertEqual(tool.TOOL_VERSION, "2.2.1")
         with open(PS_TOOL, encoding="ascii") as fh:
             self.assertIn(f"$script:ToolVersion = '{tool.TOOL_VERSION}'", fh.read())
 
@@ -2181,7 +2181,24 @@ class ScopeTests(TempDirTest):
         for title, platform in expected.items():
             self.assertEqual(tool.detect_cisco_platform(title)[0], platform, title)
         self.assertEqual([p[2] for p in tool.CISCO_PLATFORMS],
-                         ["%IOS-XE%", "%IOS-XR%", "%NX-OS%", "%ASA%", "%IOS%"])
+                         ["%IOS-XE%", "%IOS-XR%", "%NX-OS%", "%ASA%", None])
+
+    def test_classic_ios_is_vendor_only_with_a_warning(self):
+        # 2.2.1: a live 2026.4.1 server reports the hardware model as MachineType
+        # ("Cisco 1941K9"), so classic IOS carries no pattern and warns instead.
+        b = make_benchmark("Cisco_IOS_Router_NDM_STIG", [], title="Cisco IOS Router NDM")
+        before = tool._LOG_STATE["stats"]["warnings"]
+        kind, scope, note = tool.resolve_route("auto", [b], "U_Cisco_IOS_Router_Y26M10_STIG.zip")
+        self.assertEqual(scope["where"], "(Vendor = 'Cisco')")
+        self.assertEqual(scope["platform"], "IOS")
+        self.assertIsNone(scope["machine_type"])
+        self.assertIn("hardware model", note)
+        self.assertNotIn("Tentative", note)
+        self.assertEqual(tool._LOG_STATE["stats"]["warnings"], before + 1)
+        self.assertEqual(tool.scope_swql(scope)[1], {"vendor": "Cisco"})
+        narrowed = tool.resolve_route("auto", [b], "U_Cisco_IOS_Router_Y26M10_STIG.zip",
+                                      machine_type="Cisco 19%")[1]
+        self.assertEqual(narrowed["where"], "(Vendor = 'Cisco' AND MachineType LIKE 'Cisco 19%')")
 
     def test_scope_decisions(self):
         b = make_benchmark("Cisco_IOS_XE_Router_NDM_STIG", [], title="Cisco IOS XE Router NDM")

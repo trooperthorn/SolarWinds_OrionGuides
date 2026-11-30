@@ -79,8 +79,9 @@ Every report, policy and SCM policy name ends in a version suffix (--suffix, _v1
 default) that also seeds every generated id, so a new STIG release imports alongside the
 old one with --suffix _v2; a name or id that already exists refuses the run before
 anything is written, naming the next free suffix. Network STIGs are scoped by Vendor,
-and Cisco ones also by a MachineType pattern per platform (IOS-XE, IOS-XR, NX-OS, ASA,
-IOS; Tentative: the MachineType values are still to be verified against a live server).
+and Cisco ones also by a MachineType pattern per platform (IOS-XE, IOS-XR, NX-OS, ASA;
+Tentative: the MachineType values are still to be verified against a live server).
+Classic IOS is scoped by Vendor alone, with a warning, since 2.2.1.
 An unrecognized network STIG is refused unless --vendor or --node-where is given.
 
 Endpoint facts (SWIS REST on port 17774, platform 2023.1+) and the compliance verb
@@ -119,7 +120,7 @@ import zlib
 
 # One version for the tool, shared by both editions (disa_stig_tool.ps1 carries the
 # same number). It is written into every log file's start-of-run line.
-TOOL_VERSION = "2.2.0"
+TOOL_VERSION = "2.2.1"
 USER_AGENT = f"disa-stig-conversion-tool/{TOOL_VERSION}"
 
 DEFAULT_PORT = 17774
@@ -4094,18 +4095,25 @@ def detect_target(benchmarks, source_name):
 # export or schema in this repository records the actual strings. The platform is
 # read from the package file name plus each benchmark's title and source member
 # name, with -, _ and white space treated alike ("IOS-XE", "IOS_XE", "IOS XE" and
-# "IOSXE" all match), and the specific platforms are tried before classic IOS. Note
-# that '%IOS%' also matches a MachineType containing IOS-XE or IOS-XR; that overlap is
-# part of what the live check has to settle. An import logs the MachineType values
-# the vendor's nodes report, which is the check.
+# "IOSXE" all match), and the specific platforms are tried before classic IOS. An
+# import logs the MachineType values the vendor's nodes report, which is the check.
+#
+# Classic IOS has no pattern (None) since 2.2.1. Observed on a 2026.4.1 server
+# (2026-11-29): its two classic IOS nodes report the hardware model as MachineType
+# ("Cisco 1941K9", "Catalyst 37xx Stack"), not the operating system, so the earlier
+# '%IOS%' matched no node. A classic IOS STIG is therefore scoped to the vendor alone,
+# with a warning, and --machine-type narrows it to a hardware model. The other four
+# patterns stay Tentative: that server has no such device.
 CISCO_PLATFORMS = (
     ("IOS-XE", re.compile(r"\bios ?xe\b"), "%IOS-XE%"),
     ("IOS-XR", re.compile(r"\bios ?xr\b"), "%IOS-XR%"),
     ("NX-OS", re.compile(r"\bnx ?os\b"), "%NX-OS%"),
     ("ASA", re.compile(r"\basa\b"), "%ASA%"),
-    ("IOS", re.compile(r"\bios\b"), "%IOS%"),
+    ("IOS", re.compile(r"\bios\b"), None),
 )
 TENTATIVE_NOTE = "Tentative: MachineType values to be verified against a live server"
+VENDOR_ONLY_NOTE = ("MachineType holds the hardware model, not the operating system, on the "
+                    "server this was checked against, so no MachineType pattern is added")
 SCOPE_VALUE_MAX = 200
 
 
@@ -4135,7 +4143,7 @@ def platform_text(text):
 
 def detect_cisco_platform(text):
     """(platform, MachineType pattern) for the first CISCO_PLATFORMS entry that
-    matches, or (None, None)."""
+    matches, or (None, None). The pattern is None for classic IOS."""
     norm = platform_text(text)
     for platform_name, pattern, machine_type in CISCO_PLATFORMS:
         if pattern.search(norm):
@@ -4222,8 +4230,9 @@ def resolve_ncm_scope(benchmarks, source_name, node_where=None, vendor=None, mac
         found = benchmark_platforms(benchmarks, source_name)
         for bid, name, pattern in found:
             log_event("scope", f"Cisco platform for {bid}: "
-                               + (f"{name} -> MachineType LIKE '{pattern}' ({TENTATIVE_NOTE})"
-                                  if name else "not recognized"))
+                               + ("not recognized" if not name
+                                  else f"{name} -> MachineType LIKE '{pattern}' ({TENTATIVE_NOTE})"
+                                  if pattern else f"{name} -> Vendor only ({VENDOR_ONLY_NOTE})"))
         names = sorted({name or "not recognized" for _bid, name, _p in found})
         if len(names) > 1:
             listed = ", ".join(f"{bid}: {name or 'not recognized'}" for bid, name, _p in found)
@@ -4241,10 +4250,19 @@ def resolve_ncm_scope(benchmarks, source_name, node_where=None, vendor=None, mac
                    "for every Cisco node that reports a MachineType) or --node-where \"(...)\".")
             log_event("scope", msg, "error")
             raise ScopeError(msg)
-        how.append(f"platform {platform_name} detected ({TENTATIVE_NOTE})")
+        if machine_type:
+            how.append(f"platform {platform_name} detected ({TENTATIVE_NOTE})")
+        else:
+            how.append(f"platform {platform_name} detected, Vendor only")
+            log_event("scope", f"warning: {source_name}: a classic Cisco IOS STIG is scoped to "
+                               f"every node whose Vendor is {sql_literal(vendor)}, routers and "
+                               f"switches alike ({VENDOR_ONLY_NOTE}). Pass --machine-type PATTERN "
+                               "with a hardware model your nodes report (for example 'Cisco 19%') "
+                               "or --node-where \"(...)\" to narrow it.", "warn")
     where = node_where_for(vendor, machine_type)
-    log_event("scope", f"NCM node scope {where} ({', '.join(how)}); the console node picker "
-                       "shows Vendor only, the MachineType condition is in the SQL part")
+    log_event("scope", f"NCM node scope {where} ({', '.join(how)})"
+                       + ("; the console node picker shows Vendor only, the MachineType "
+                          "condition is in the SQL part" if machine_type else ""))
     return {"where": where, "vendor": vendor, "machine_type": machine_type,
             "platform": platform_name, "explicit": False, "how": ", ".join(how)}
 
@@ -4282,7 +4300,8 @@ def scope_preflight(swis, scope, allow_empty=False, log=print):
                              for r in sample if isinstance(r, dict))
             log_event("scope", f"MachineType values reported by Vendor '{scope['vendor']}' nodes "
                                f"(up to 25): {seen or 'none'}"
-                               + (f" - {TENTATIVE_NOTE}" if scope.get("platform") else ""))
+                               + (f" - {TENTATIVE_NOTE}" if scope.get("platform")
+                                  and scope.get("machine_type") else ""))
         except (SwisError, ValueError, TypeError) as exc:
             log_event("scope", f"could not sample MachineType values: {exc}", "warn")
     if count:
@@ -4290,7 +4309,8 @@ def scope_preflight(swis, scope, allow_empty=False, log=print):
         return count
     msg = (f"the node scope {scope['where']} matches no node on this server"
            + (f" ({TENTATIVE_NOTE}; the MachineType values Vendor '{scope['vendor']}' nodes "
-              "report are in the run log)" if scope.get("platform") else "")
+              "report are in the run log)" if scope.get("platform")
+              and scope.get("machine_type") else "")
            + ". A report scoped to no node evaluates nothing, which reads like compliance.")
     if allow_empty:
         _say(log, "scope", f"warning: {msg} Importing anyway (--allow-empty-scope).", "warn")
@@ -4526,7 +4546,8 @@ def resolve_route(target, benchmarks, source_name, node_where=None, vendor=None,
         note = f"target: NCM — node scope {where} (--node-where)"
     elif scope["platform"]:
         note = (f"target: NCM — vendor {scope['vendor']}, platform {scope['platform']} "
-                f"detected, node scope {where} ({TENTATIVE_NOTE})")
+                f"detected, node scope {where} "
+                f"({TENTATIVE_NOTE if scope['machine_type'] else VENDOR_ONLY_NOTE})")
     else:
         note = f"target: NCM — vendor {scope['vendor']}, node scope {where} ({scope['how']})"
     log_event("route", note)

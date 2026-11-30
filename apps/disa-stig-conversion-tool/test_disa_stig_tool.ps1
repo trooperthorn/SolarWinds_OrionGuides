@@ -321,6 +321,13 @@ try {
     $mkBench = { param($id, $title) @{ BenchmarkId = $id; Title = $title; Source = "$id-xccdf.xml"; Version = '1'; Release = 'R'; StatusDate = ''; Edition = 'manual'; Rules = @() } }
     $xe = Resolve-NcmScope @(& $mkBench 'Cisco_IOS_XE_Router_NDM_STIG' 'Cisco IOS XE Router NDM') 'U_Cisco_IOS-XE_Router_Y26M07_STIG.zip' 'auto' '' ''
     Assert-Equal "(Vendor = 'Cisco' AND MachineType LIKE '%IOS-XE%')" $xe.Where 'Cisco IOS XE scope adds the MachineType pattern'
+    # 2.2.1: classic IOS carries no MachineType pattern (a live 2026.4.1 server reports the
+    # hardware model there), so the scope is the vendor alone and -MachineType narrows it.
+    $ios = Resolve-NcmScope @(& $mkBench 'Cisco_IOS_Router_NDM_STIG' 'Cisco IOS Router NDM') 'U_Cisco_IOS_Router_Y26M10_STIG.zip' 'auto' '' ''
+    Assert-Equal "(Vendor = 'Cisco')" $ios.Where 'classic Cisco IOS scope is Vendor only'
+    Assert-True ($ios.Platform -eq 'IOS' -and -not $ios.MachineType) 'classic IOS keeps its platform and has no MachineType pattern'
+    $iosNarrow = Resolve-NcmScope @(& $mkBench 'Cisco_IOS_Router_NDM_STIG' 'Cisco IOS Router NDM') 'U_Cisco_IOS_Router_Y26M10_STIG.zip' 'auto' '' 'Cisco 19%'
+    Assert-Equal "(Vendor = 'Cisco' AND MachineType LIKE 'Cisco 19%')" $iosNarrow.Where '-MachineType narrows a classic IOS scope'
     $sel = New-NodeSelectionString $xe.Where
     Assert-True ($sel.Contains('<SelectedValue>Cisco</SelectedValue>') -and -not $sel.Substring(0, $sel.IndexOf('SQL:')).Contains('MachineType')) 'the picker stays Vendor-only'
     $jun = Resolve-NcmScope @(& $mkBench 'Juniper_SRX_STIG' 'Juniper SRX SG NDM') 'U_Juniper_SRX.zip' 'auto' '' ''

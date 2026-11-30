@@ -108,7 +108,7 @@ $ErrorActionPreference = 'Stop'
 
 # One version for the tool, shared by both editions (disa_stig_tool.py carries the
 # same number). It is written into every log file's start-of-run line.
-$script:ToolVersion = '2.2.0'
+$script:ToolVersion = '2.2.1'
 # The parameters this run was started with, for the start-of-run log line.
 $script:BoundAtStart = [ordered]@{}
 foreach ($boundKey in $PSBoundParameters.Keys) { $script:BoundAtStart[$boundKey] = $PSBoundParameters[$boundKey] }
@@ -3871,15 +3871,23 @@ function Get-FileModule([string]$FilePath, [string]$TargetChoice = 'auto') {
 # is read from the package file name plus each benchmark's title and source member
 # name, with -, _ and white space treated alike ("IOS-XE", "IOS_XE", "IOS XE" and
 # "IOSXE" all match), and the specific platforms are tried before classic IOS.
-# '%IOS%' also matches a MachineType containing IOS-XE or IOS-XR; that overlap is
-# part of what the live check has to settle. Same table as Python CISCO_PLATFORMS.
+# Same table as Python CISCO_PLATFORMS.
+#
+# Classic IOS has no pattern ($null) since 2.2.1. Observed on a 2026.4.1 server
+# (2026-11-29): its two classic IOS nodes report the hardware model as MachineType
+# ("Cisco 1941K9", "Catalyst 37xx Stack"), not the operating system, so the earlier
+# '%IOS%' matched no node. A classic IOS STIG is therefore scoped to the vendor
+# alone, with a warning, and -MachineType narrows it to a hardware model. The other
+# four patterns stay Tentative: that server has no such device.
 $script:CiscoPlatforms = @(
     @('IOS-XE', '\bios ?xe\b', '%IOS-XE%'),
     @('IOS-XR', '\bios ?xr\b', '%IOS-XR%'),
     @('NX-OS', '\bnx ?os\b', '%NX-OS%'),
     @('ASA', '\basa\b', '%ASA%'),
-    @('IOS', '\bios\b', '%IOS%'))
+    @('IOS', '\bios\b', $null))
 $script:TentativeNote = 'Tentative: MachineType values to be verified against a live server'
+$script:VendorOnlyNote = ('MachineType holds the hardware model, not the operating system, on the ' +
+    'server this was checked against, so no MachineType pattern is added')
 $script:ScopeValueMax = 200
 $script:ScopeSampleSwql = ('SELECT TOP 25 Vendor, MachineType, COUNT(NodeID) AS N FROM Orion.Nodes ' +
     'WHERE Vendor = @vendor GROUP BY Vendor, MachineType ORDER BY MachineType')
@@ -3969,7 +3977,8 @@ function Resolve-NcmScope($Benchmarks, [string]$SourcePath, [string]$Where, [str
             $bid = $b.BenchmarkId; if (-not $bid) { $bid = $b.Title }
             $hit = Get-CiscoPlatform ($leaf + ' ' + $b.Title + ' ' + $b.Source)
             [void]$found.Add(@{ Id = $bid; Platform = $hit[0]; Pattern = $hit[1] })
-            if ($hit[0]) { Write-ToolLog scope info "Cisco platform for ${bid}: $($hit[0]) -> MachineType LIKE '$($hit[1])' ($($script:TentativeNote))" }
+            if ($hit[0] -and $hit[1]) { Write-ToolLog scope info "Cisco platform for ${bid}: $($hit[0]) -> MachineType LIKE '$($hit[1])' ($($script:TentativeNote))" }
+            elseif ($hit[0]) { Write-ToolLog scope info "Cisco platform for ${bid}: $($hit[0]) -> Vendor only ($($script:VendorOnlyNote))" }
             else { Write-ToolLog scope info "Cisco platform for ${bid}: not recognized" }
         }
         $names = @($found | ForEach-Object { if ($_.Platform) { $_.Platform } else { 'not recognized' } } | Sort-Object -Unique)
@@ -3989,11 +3998,20 @@ function Resolve-NcmScope($Benchmarks, [string]$SourcePath, [string]$Where, [str
             Write-ToolLog scope error $msg
             throw (New-ScopeError $msg)
         }
-        [void]$how.Add("platform $platform detected ($($script:TentativeNote))")
+        if ($pattern) {
+            [void]$how.Add("platform $platform detected ($($script:TentativeNote))")
+        } else {
+            [void]$how.Add("platform $platform detected, Vendor only")
+            Write-ToolLog scope warn ("warning: ${leaf}: a classic Cisco IOS STIG is scoped to every node whose " +
+                "Vendor is $(ConvertTo-SqlLiteral $vendorName), routers and switches alike " +
+                "($($script:VendorOnlyNote)). Pass -MachineType PATTERN with a hardware model your nodes " +
+                "report (for example 'Cisco 19%') or -NodeWhere `"(...)`" to narrow it.")
+        }
     }
     $w = Get-NodeWhere $vendorName $pattern
-    Write-ToolLog scope info ("NCM node scope $w (" + ($how -join ', ') + '); the console node picker shows ' +
-        'Vendor only, the MachineType condition is in the SQL part')
+    $pickerTail = ''
+    if ($pattern) { $pickerTail = '; the console node picker shows Vendor only, the MachineType condition is in the SQL part' }
+    Write-ToolLog scope info ("NCM node scope $w (" + ($how -join ', ') + ')' + $pickerTail)
     return @{ Where = $w; Vendor = $vendorName; MachineType = $pattern; Platform = $platform
               Explicit = $false; How = ($how -join ', ') }
 }
@@ -4037,7 +4055,7 @@ function Invoke-ScopePreflight($Conn, $Scope, [bool]$AllowEmpty, [scriptblock]$L
             $sample = @(Invoke-SwisQuery $Conn $script:ScopeSampleSwql @{ vendor = $Scope.Vendor })
             $seen = (@($sample | ForEach-Object { "$(Get-RowValue $_ 'MachineType') ($(Get-RowValue $_ 'N'))" }) -join '; ')
             if (-not $seen) { $seen = 'none' }
-            $tail = ''; if ($Scope.Platform) { $tail = " - $($script:TentativeNote)" }
+            $tail = ''; if ($Scope.Platform -and $Scope.MachineType) { $tail = " - $($script:TentativeNote)" }
             Write-ToolLog scope info "MachineType values reported by Vendor '$($Scope.Vendor)' nodes (up to 25): $seen$tail"
         } catch { Write-ToolLog scope warn "could not sample MachineType values: $($_.Exception.Message)" }
     }
@@ -4046,7 +4064,7 @@ function Invoke-ScopePreflight($Conn, $Scope, [bool]$AllowEmpty, [scriptblock]$L
         return $count
     }
     $msg = "the node scope $($Scope.Where) matches no node on this server"
-    if ($Scope.Platform) { $msg += " ($($script:TentativeNote); the MachineType values Vendor '$($Scope.Vendor)' nodes report are in the run log)" }
+    if ($Scope.Platform -and $Scope.MachineType) { $msg += " ($($script:TentativeNote); the MachineType values Vendor '$($Scope.Vendor)' nodes report are in the run log)" }
     $msg += '. A report scoped to no node evaluates nothing, which reads like compliance.'
     if ($AllowEmpty) {
         Send-Log $Log 'scope' 'warn' "[NCM] warning: $msg Importing anyway (-AllowEmptyScope)."

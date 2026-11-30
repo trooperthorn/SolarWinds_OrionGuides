@@ -20,7 +20,7 @@ it is refused, offline `convert` included, until `--vendor` or `--node-where` sa
 nodes it applies to. Earlier builds scoped it to every Cisco node.
 
 The tool ships in **two self-contained single-file editions**, both at version
-**2.2.0** (`TOOL_VERSION` in the Python file, `$script:ToolVersion` in the PowerShell
+**2.2.1** (`TOOL_VERSION` in the Python file, `$script:ToolVersion` in the PowerShell
 file; every run log records it). The Python edition is the reference. For the same input
 and [version suffix](#version-suffix-and-the-upgrade-workflow) both derive the same NCM
 `RuleId`s and `PolicyId`s, the same SCM policy and rule `uniqueId`s, the same report and
@@ -62,6 +62,49 @@ Both GUIs open with a disclaimer — *"This is not built by SolarWinds Inc. or D
 All Code is visible for Code Audit and documentation is available for SWIS calls."* —
 and require acknowledging that imported reports must be checked and that resolution
 falls on Agency application of the DISA STIG standards before the tool opens.
+
+## What changed in 2.2.1
+
+2.2.1 (2026-11-29) changes one default in both editions, after a read-only check of what
+earlier imports left on a live 2026.4.1 server.
+
+- **A classic Cisco IOS STIG is scoped by Vendor alone, with a warning.** The Tentative
+  `MachineType LIKE '%IOS%'` pattern is gone. On that server the two classic IOS nodes
+  report the hardware model as `MachineType` (`Cisco 1941K9` for a 1941 router,
+  `Catalyst 37xx Stack` for a 3750-X stack), not the operating system, so `%IOS%` selected
+  no node. The scope is now `(Vendor = 'Cisco')`, and every run logs a warning that this
+  reaches routers and switches alike and names `--machine-type` / `-MachineType` (for
+  example `'Cisco 19%'`) or `--node-where` as the way to narrow it. This is also what an
+  API import stored before: the server rebuilds the SQL from the typed criteria and
+  dropped the `MachineType` condition. The IOS-XE, IOS-XR, NX-OS and ASA patterns are
+  unchanged and still Tentative, because that server has no such device.
+- **Consequence to plan for.** A Router STIG imported with the default scope is evaluated
+  against Cisco switches too. On the checked server both IOS Router reports ran against
+  the 3750-X stack as well as the router.
+
+Also observed in that check, none of it changing the tool:
+
+- All six IOS Router reports of 2.1.0's three-mode import (`_v1`, `_v2`, `_v3`) were still
+  enabled and cached, 35 NDM and 92 RTR rules each, 381 tool-owned rules with none
+  orphaned. `Cirrus.PolicyRules.Pattern` is empty for a blocks-mode rule, whose patterns
+  are multi-line, so an empty `Pattern` column is not a missing pattern.
+- Heuristic and blocks rules pass or fail on the STIG's example values (`logging x.x.x.x`,
+  `router bgp xx`, `ip vrf CUST1`), as the drafts notes say. Their results are not
+  compliance results until the patterns are reviewed.
+- Four generated SCM policies (Windows Server 2022 and 2025, Windows 11, and a Windows
+  Server 2022 SCAP benchmark) hold one `Orion.PolicyEngine.DataSource` per rule and every
+  rule has its condition, check text and fix text.
+- **Still Unverified: the Windows probe's Failed state.** The one assignment found
+  reported every rule Unknown with `scm.PollingError`, "Polling job timeout", because that
+  node's agent was disconnected. That is the case
+  [Why un-reviewed SCM rules show Failed](#why-un-reviewed-scm-rules-show-failed) warns
+  about: Unknown here was a polling failure, not a review state.
+- Two SolarWinds built-in policies on that server share one rule `UniqueId`, so the
+  server does hold the same rule id under two policies. **Unverified:** whether
+  `ImportPolicy` accepts such a file, since those policies were not imported by this tool.
+- The SWIS endpoint on 17774 answered an unauthenticated request with
+  `WWW-Authenticate: Basic realm="SWIS", Bearer realm="SWIS"`, and a Bearer token was
+  accepted for queries. The tool itself still signs in with a user name and password.
 
 ## What changed in 2.2.0
 
@@ -559,11 +602,18 @@ decided like this, in both editions:
    | IOS-XR | `ios xr`, `ios-xr`, `iosxr` | `MachineType LIKE '%IOS-XR%'` |
    | NX-OS | `nx os`, `nx-os`, `nxos` | `MachineType LIKE '%NX-OS%'` |
    | ASA | `asa` as a word | `MachineType LIKE '%ASA%'` |
-   | IOS (classic, only when none of the above match) | `ios` as a word | `MachineType LIKE '%IOS%'` |
+   | IOS (classic, only when none of the above match) | `ios` as a word | none: Vendor only, with a warning (2.2.1) |
+
+   **Classic IOS (2.2.1, observed on a 2026.4.1 server).** Its classic IOS nodes report
+   the hardware model as `MachineType` (`Cisco 1941K9`, `Catalyst 37xx Stack`), so the
+   earlier `%IOS%` matched no node and was removed. A classic IOS STIG is scoped to
+   `(Vendor = 'Cisco')`, which reaches every Cisco router and switch; the run warns and
+   `--machine-type` with a hardware model (`'Cisco 19%'`) or `--node-where` narrows it.
 
    **Tentative: MachineType values to be verified against a live server.** Nothing in
-   this repository records what `Orion.Nodes.MachineType` holds for these platforms, and
-   `%IOS%` also matches any `MachineType` containing IOS-XE or IOS-XR. The import logs
+   this repository records what `Orion.Nodes.MachineType` holds for the other four
+   platforms, and the classic IOS observation suggests it may be a hardware model there
+   too. The import logs
    the `MachineType` values the vendor's nodes report (up to 25, with counts), which is
    the check. A Cisco STIG whose platform is not recognized (Cisco ISE, for example), or
    a package whose benchmarks name different platforms, is refused rather than scoped to
