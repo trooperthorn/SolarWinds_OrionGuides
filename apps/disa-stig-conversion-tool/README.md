@@ -133,10 +133,17 @@ attestation rule fails whatever the machine holds, so it is a checklist, not a s
   all 207 agree: a collected number equal to the expected one passed, any other number
   failed, and a missing key or value failed unless the STIG accepts a missing value, in
   which case it passed (5 rules on each node). Most failures, 42 or 43 per node, were a
-  key or value that does not exist. **Unverified:** the collected values against a direct
-  registry read on those servers (the Windows 11 trial above had one; here the account
-  running the check had no remote registry access), the Windows Server 2025 conversion on
-  a server, and any other Windows STIG.
+  key or value that does not exist.
+- **The Windows Server 2025 conversion, verified live the same way (2026-11-30).**
+  Converted with `--suffix _v2`, it was stored as 291 rules, 65 of them `!scm.registry`.
+  On two Windows Server 2025 agent nodes it reported 18 registry rules Passed and 47
+  Failed on each, all 226 attestations Failed, and no row in
+  `Orion.PolicyEngine.AssignedRuleError`. All 130 registry verdicts agree with the
+  collected values, including the 5 rules per node that passed on a missing value; 42 of
+  the failures per node were a key or value that does not exist.
+- **Unverified for both server policies:** the collected values against a direct registry
+  read on those servers (the Windows 11 trial above had one; here the account running the
+  check had no remote registry access), and any other Windows STIG.
 
 Also settled live since 2.2.1: a policy from the current build (the Windows Server 2022
 SCAP benchmark, single-quoted probe) evaluated to Failed for all 216 rules on a Windows
