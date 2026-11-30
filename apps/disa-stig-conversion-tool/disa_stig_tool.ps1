@@ -1211,13 +1211,25 @@ function Get-NcmPolicyId($Benchmark, [string]$Suffix = '_v1') {
     return Get-DeterministicGuid ('stig2ncm-policy:' + $key + $Suffix)
 }
 
-function Get-ScmPolicyUniqueId($Benchmark, [string]$Suffix = '_v1') {
-    $key = $Benchmark.BenchmarkId; if (-not $key) { $key = $Benchmark.Title }
-    return Get-DeterministicGuid ('stig2ncm-scm:' + $key + $Suffix)
+function Test-ScmScap($Benchmark) {
+    # True for a SCAP Benchmark edition (Python scm_is_scap). DISA publishes it under the
+    # same benchmark id and rule ids as the manual STIG, so its SCM ids take their own
+    # seed: with one shared seed the two editions of one product, converted with the same
+    # suffix, carried the same policy uniqueId and nearly all the same rule uniqueIds.
+    # A benchmark with no Edition field (a policy read back from an SCM YAML file) is not one.
+    if (-not (Test-RuleField $Benchmark 'Edition')) { return $false }
+    return ((Get-DedupeEdition $Benchmark) -eq 'scap')
 }
 
-function Get-ScmRuleUniqueId($Rule, [string]$Suffix = '_v1') {
-    return Get-DeterministicGuid ('stig2ncm-scm-rule:' + $Rule.RuleId + $Suffix)
+function Get-ScmPolicyUniqueId($Benchmark, [string]$Suffix = '_v1') {
+    $key = $Benchmark.BenchmarkId; if (-not $key) { $key = $Benchmark.Title }
+    $seed = 'stig2ncm-scm:'; if (Test-ScmScap $Benchmark) { $seed = 'stig2ncm-scm-scap:' }
+    return Get-DeterministicGuid ($seed + $key + $Suffix)
+}
+
+function Get-ScmRuleUniqueId($Rule, [string]$Suffix = '_v1', [bool]$Scap = $false) {
+    $seed = 'stig2ncm-scm-rule:'; if ($Scap) { $seed = 'stig2ncm-scm-scap-rule:' }
+    return Get-DeterministicGuid ($seed + $Rule.RuleId + $Suffix)
 }
 
 function Get-ScmPolicyName($Benchmark, [string]$Suffix = '_v1') {
@@ -2062,6 +2074,7 @@ function ConvertTo-ScmPolicyYaml($Benchmark, [string]$Suffix = '_v1', [string]$O
     $Suffix = Test-Suffix $Suffix
     $name = Get-ScmPolicyName $Benchmark $Suffix
     $uid = Get-ScmPolicyUniqueId $Benchmark $Suffix
+    $scap = Test-ScmScap $Benchmark
     $ruleList = @($Benchmark.Rules)
     $checks = @{}
     if ($RuleMode -eq 'heuristic' -and $OsFamily -eq 'windows') {
@@ -2107,7 +2120,7 @@ function ConvertTo-ScmPolicyYaml($Benchmark, [string]$Suffix = '_v1', [string]$O
         # Failed (same as the Python edition).
         $displayId = $r.VulnId; if ((Test-RuleField $r 'DisplayId') -and $r.DisplayId) { $displayId = $r.DisplayId }
         [void]$lines.Add('- displayId: ' + (Y $displayId))
-        [void]$lines.Add('  uniqueId: ' + (Get-ScmRuleUniqueId $r $Suffix))
+        [void]$lines.Add('  uniqueId: ' + (Get-ScmRuleUniqueId $r $Suffix $scap))
         $title = Limit-Text $r.Title 250
         [void]$lines.Add('  name: ' + (Y $title))
         [void]$lines.Add("  severity: $sev")
@@ -4268,7 +4281,7 @@ function Test-ScmCollision($Conn, $Benchmarks, [string]$Suffix, [scriptblock]$Lo
             [void]$hits.Add("policy `"$(Get-RowValue $row 'Name')`" (PolicyID $(Get-RowValue $row 'PolicyID'), UniqueId $(Get-RowValue $row 'UniqueId'))")
         }
     }
-    $ruleIds = @($Benchmarks | ForEach-Object { $bench = $_; @($bench.Rules) | ForEach-Object { Get-ScmRuleUniqueId $_ $Suffix } })
+    $ruleIds = @($Benchmarks | ForEach-Object { $bench = $_; $benchScap = Test-ScmScap $bench; @($bench.Rules) | ForEach-Object { Get-ScmRuleUniqueId $_ $Suffix $benchScap } })
     if ($ruleIds.Count -gt 0) {
         $sample = @(Invoke-SwisQuery $Conn 'SELECT TOP 1 UniqueId FROM Orion.PolicyEngine.Rule' $null)
         $known = $null

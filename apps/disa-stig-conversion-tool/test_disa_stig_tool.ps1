@@ -290,6 +290,10 @@ try {
     Assert-Equal (Get-DeterministicGuid 'stig2ncm-policy:Untitled Benchmark_v1') (Get-NcmPolicyId $noId) 'NCM PolicyId falls back to the title'
     Assert-Equal (Get-DeterministicGuid 'stig2ncm-scm:Cisco_IOS_Router_NDM_STIG_v1') (Get-ScmPolicyUniqueId $withId) 'SCM uniqueId seeds on the benchmark id and _v1'
     Assert-Equal (Get-DeterministicGuid 'stig2ncm-scm:Untitled Benchmark_v2') (Get-ScmPolicyUniqueId $noId '_v2') 'SCM uniqueId falls back to the title, with the suffix'
+    $scapId = @{ BenchmarkId = 'Cisco_IOS_Router_NDM_STIG'; Title = 'Cisco IOS Router NDM'; Edition = 'scap' }
+    Assert-Equal (Get-DeterministicGuid 'stig2ncm-scm-scap:Cisco_IOS_Router_NDM_STIG_v1') (Get-ScmPolicyUniqueId $scapId) 'a SCAP Benchmark edition takes its own SCM policy seed'
+    Assert-Equal (Get-DeterministicGuid 'stig2ncm-scm-scap-rule:SV-1r1_rule_v1') (Get-ScmRuleUniqueId @{ RuleId = 'SV-1r1_rule' } '_v1' $true) 'and its own SCM rule seed'
+    Assert-Equal (Get-DeterministicGuid 'stig2ncm-scm-rule:SV-1r1_rule_v1') (Get-ScmRuleUniqueId @{ RuleId = 'SV-1r1_rule' }) 'a manual STIG rule keeps the earlier seed'
     Assert-True ((Get-NcmPolicyId $withId) -ne (Get-DeterministicGuid 'stig2ncm-policy:Cisco_IOS_Router_NDM_STIGCisco IOS Router NDM')) 'old id+title seed is no longer used'
     Assert-True ((Get-NcmPolicyId $withId) -ne (Get-DeterministicGuid 'stig2ncm-policy:Cisco_IOS_Router_NDM_STIG')) 'the pre-2.0.0 unsuffixed seed is no longer used'
 

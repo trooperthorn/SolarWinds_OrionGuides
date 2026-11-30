@@ -693,6 +693,17 @@ class SeedTests(unittest.TestCase):
         self.assertIn(f"  uniqueId: {u('stig2ncm-scm-rule:SV-1r1_rule_v1')}\n", yaml_text)
         self.assertIn(f"uniqueId: {u('stig2ncm-scm:Some Title_v3')}\n",
                       tool.xccdf_to_scm_yaml(no_id, "_v3"))
+        # The SCAP Benchmark edition of the same benchmark id and rule ids takes its own
+        # SCM seeds, so it does not clash with the manual STIG under the same suffix.
+        scap = dict(with_id, edition="scap")
+        scap_yaml = tool.xccdf_to_scm_yaml(scap)
+        self.assertIn(f"uniqueId: {u('stig2ncm-scm-scap:Test_NDM_v1')}\n", scap_yaml)
+        self.assertIn(f"  uniqueId: {u('stig2ncm-scm-scap-rule:SV-1r1_rule_v1')}\n", scap_yaml)
+        self.assertNotIn(u("stig2ncm-scm:Test_NDM_v1"), scap_yaml)
+        self.assertNotIn(u("stig2ncm-scm-rule:SV-1r1_rule_v1"), scap_yaml)
+        oval_only = make_benchmark("Test_NDM", [dict(make_rule(1), oval_ref="oval:x:def:1",
+                                                     check_content="")])
+        self.assertEqual(tool.scm_policy_uid(oval_only), u("stig2ncm-scm-scap:Test_NDM_v1"))
         # The pre-2.0.0 unsuffixed seeds are not used any more.
         self.assertNotEqual(report["AssignedPolicies"][0]["PolicyId"], u("stig2ncm-policy:Test_NDM"))
 

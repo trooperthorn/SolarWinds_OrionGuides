@@ -3922,7 +3922,7 @@ def scm_collision_check(swis, benchmarks, suffix=DEFAULT_SUFFIX, log=print):
         for row in found or []:
             hits.append(f"policy \"{_row_value(row, 'Name')}\" (PolicyID "
                         f"{_row_value(row, 'PolicyID')}, UniqueId {_row_value(row, 'UniqueId')})")
-    rule_ids = [scm_rule_uid(r, suffix) for b in benchmarks for r in b["rules"]]
+    rule_ids = [scm_rule_uid(r, suffix, scm_is_scap(b)) for b in benchmarks for r in b["rules"]]
     if rule_ids:
         sample = swis.query("SELECT TOP 1 UniqueId FROM Orion.PolicyEngine.Rule")
         known = _row_value(sample[0], "UniqueId") if isinstance(sample, list) and sample else None
@@ -4436,13 +4436,25 @@ def scm_policy_name(benchmark, suffix=DEFAULT_SUFFIX):
                        suffix)
 
 
+def scm_is_scap(benchmark):
+    """True for a SCAP Benchmark edition (dedupe_edition). DISA publishes it under the
+    same benchmark id and rule ids as the manual STIG, so its SCM ids take their own
+    seed: with one shared seed the two editions of one product, converted with the same
+    suffix, carried the same policy uniqueId and nearly all the same rule uniqueIds."""
+    if benchmark.get("edition") is None:   # a policy read back from an SCM YAML file
+        return False
+    return dedupe_edition(benchmark) == "scap"
+
+
 def scm_policy_uid(benchmark, suffix=DEFAULT_SUFFIX):
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, "stig2ncm-scm:" + (benchmark["benchmark_id"]
-                                                                 or benchmark["title"]) + suffix))
+    seed = "stig2ncm-scm-scap:" if scm_is_scap(benchmark) else "stig2ncm-scm:"
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, seed + (benchmark["benchmark_id"]
+                                                      or benchmark["title"]) + suffix))
 
 
-def scm_rule_uid(rule, suffix=DEFAULT_SUFFIX):
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, "stig2ncm-scm-rule:" + rule["rule_id"] + suffix))
+def scm_rule_uid(rule, suffix=DEFAULT_SUFFIX, scap=False):
+    seed = "stig2ncm-scm-scap-rule:" if scap else "stig2ncm-scm-rule:"
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, seed + rule["rule_id"] + suffix))
 
 
 def xccdf_to_scm_yaml(benchmark, suffix=DEFAULT_SUFFIX, os_family="windows", probe_template=None,
@@ -4459,6 +4471,7 @@ def xccdf_to_scm_yaml(benchmark, suffix=DEFAULT_SUFFIX, os_family="windows", pro
     suffix = validate_suffix(suffix)
     name = scm_policy_name(benchmark, suffix)
     policy_uid = scm_policy_uid(benchmark, suffix)
+    scap = scm_is_scap(benchmark)
     checks = {}
     if mode == "heuristic" and os_family == "windows":
         for i, r in enumerate(benchmark["rules"]):
@@ -4504,7 +4517,7 @@ def xccdf_to_scm_yaml(benchmark, suffix=DEFAULT_SUFFIX, os_family="windows", pro
         # Failed.
         lines += [
             f"- displayId: {_yq(r.get('display_id') or r['vuln_id'])}",
-            f"  uniqueId: {scm_rule_uid(r, suffix)}",
+            f"  uniqueId: {scm_rule_uid(r, suffix, scap)}",
             f"  name: {_yq(r['title'][:250])}",
             f"  severity: {r['severity'].capitalize()}",
             f"  description: {_yq(scm_rule_description(r))}",

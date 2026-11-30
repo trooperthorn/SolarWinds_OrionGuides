@@ -103,6 +103,20 @@ attestation rule fails whatever the machine holds, so it is a checklist, not a s
   recognized, so review a rule before relying on its result. Rule ids, names
   and counts are the same in every mode, so a `heuristic` import needs its own `--suffix`
   beside an existing `manual` one.
+- **A SCAP Benchmark edition no longer shares SCM ids with the manual STIG.** DISA
+  publishes both editions of a product under one benchmark id and the same rule ids, and
+  the SCM `uniqueId` seeds used only those. The Windows Server 2022 manual STIG converted
+  with `_v1` therefore carried the policy `uniqueId` of the Windows Server 2022 SCAP
+  Benchmark policy already imported with `_v1` on the test server, and 213 of that
+  policy's 216 rule `uniqueId`s. A SCAP edition now seeds on `stig2ncm-scm-scap:` and
+  `stig2ncm-scm-scap-rule:`; a manual STIG keeps `stig2ncm-scm:` and
+  `stig2ncm-scm-rule:`, so its ids are what earlier builds generated. Consequence: a SCAP
+  Benchmark policy imported by an earlier build is not recognized by id any more, only by
+  its name, and a manual STIG import under the same suffix still finds that older
+  policy's ids on the server and is refused until one of the two uses another suffix or
+  the older policy is removed. The NCM ids are unchanged. **Unverified:** what
+  `ImportPolicy` does with a `uniqueId` that already exists; the clash was found by
+  comparing ids, not by importing.
 - **Command line only.** Both GUIs still generate attestation-only SCM policies.
 - **Verified live on 2026.4.1 (2026-11-30).** Run over the 257 check texts of the
   Windows 11 STIG V2 R9 policy stored on that server, the generator drafts 92 registry
