@@ -56,7 +56,7 @@ if ($ParityJson) {
             $c.folder ([bool]$c.enabled) $c.configType $a.Suffix
         [void]$fileResults.Add([ordered]@{
             reports = @($reports)
-            scm     = @($benches | ForEach-Object { ConvertTo-ScmPolicyYaml $_ $a.Suffix $a.Family $a.Template })
+            scm     = @($benches | ForEach-Object { ConvertTo-ScmPolicyYaml $_ $a.Suffix $a.Family $a.Template ([string]$c.mode) })
             scmIds  = @($benches | ForEach-Object { Get-ScmPolicyUniqueId $_ $a.Suffix })
         })
     }
@@ -67,7 +67,7 @@ if ($ParityJson) {
         $reports = New-NcmReports $benches $c.baseName $c.where $c.mode $c.folder ([bool]$c.enabled) $c.configType $a.Suffix
         [void]$memResults.Add([ordered]@{
             reports = @($reports)
-            scm     = @($benches | ForEach-Object { ConvertTo-ScmPolicyYaml $_ $a.Suffix $a.Family $a.Template })
+            scm     = @($benches | ForEach-Object { ConvertTo-ScmPolicyYaml $_ $a.Suffix $a.Family $a.Template ([string]$c.mode) })
             scmIds  = @($benches | ForEach-Object { Get-ScmPolicyUniqueId $_ $a.Suffix })
         })
     }
@@ -321,6 +321,25 @@ try {
     $mkBench = { param($id, $title) @{ BenchmarkId = $id; Title = $title; Source = "$id-xccdf.xml"; Version = '1'; Release = 'R'; StatusDate = ''; Edition = 'manual'; Rules = @() } }
     $xe = Resolve-NcmScope @(& $mkBench 'Cisco_IOS_XE_Router_NDM_STIG' 'Cisco IOS XE Router NDM') 'U_Cisco_IOS-XE_Router_Y26M07_STIG.zip' 'auto' '' ''
     Assert-Equal "(Vendor = 'Cisco' AND MachineType LIKE '%IOS-XE%')" $xe.Where 'Cisco IOS XE scope adds the MachineType pattern'
+    # 2.3.0: SCM registry checks, drafted only in heuristic mode from one exact HKLM REG_DWORD value.
+    $regText = "If not configured, this is a finding:`r`n`r`nRegistry Hive: HKEY_LOCAL_MACHINE `r`nRegistry Path: \SOFTWARE\Policies\Test\`r`n`r`nValue Name: TestValue`r`n`r`nValue Type: REG_DWORD`r`nValue: 0x00000001 (1)`r`n"
+    $rc = Get-ScmRegistryCheck $regText
+    Assert-True ($rc -and $rc.Key -ceq 'HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Test\' -and $rc.Name -ceq 'TestValue' -and $rc.Expected -eq 1 -and -not $rc.AllowMissing) 'a single exact DWORD becomes a registry check'
+    $rcMissing = Get-ScmRegistryCheck ($regText.Replace('0x00000001 (1)', '0 (or if the Value Name does not exist)'))
+    Assert-True ($rcMissing -and $rcMissing.Expected -eq 0 -and $rcMissing.AllowMissing) 'a value that may be missing is recognized'
+    Assert-True ($null -eq (Get-ScmRegistryCheck ($regText.Replace('0x00000001 (1)', '0x00000001 (1) (or greater)')))) 'a range stays an attestation'
+    Assert-True ($null -eq (Get-ScmRegistryCheck ($regText.Replace('HKEY_LOCAL_MACHINE', 'HKEY_CURRENT_USER')))) 'HKEY_CURRENT_USER stays an attestation'
+    Assert-True ($null -eq (Get-ScmRegistryCheck ($regText.Replace('TestValue', 'Bad$(x)')))) 'a value name outside the allow-list stays an attestation'
+    Assert-True ($null -eq (Get-ScmRegistryCheck ($regText + "Value Name: Second`r`nValue: 1`r`n"))) 'two values stay an attestation'
+    $regBench = @{ BenchmarkId = 'Reg_STIG'; Title = 'Reg STIG'; Source = 'reg-xccdf.xml'; Version = '1'; Release = 'R'; StatusDate = ''; Edition = 'manual'
+                   Rules = @(@{ VulnId = 'V-41'; RuleId = 'SV-41r1_rule'; StigId = 'T-41'; Severity = 'medium'; Title = 'Reg rule'; Discussion = 'd'; CheckContent = $regText; OvalRef = ''; FixText = 'f'; Ccis = @() },
+                             @{ VulnId = 'V-42'; RuleId = 'SV-42r1_rule'; StigId = 'T-42'; Severity = 'medium'; Title = 'Manual rule'; Discussion = 'd'; CheckContent = 'Verify it by hand.'; OvalRef = ''; FixText = 'f'; Ccis = @() }) }
+    $regManual = ConvertTo-ScmPolicyYaml $regBench
+    Assert-True (-not $regManual.Contains('!scm.registry')) 'manual mode drafts no registry check'
+    $regYaml = ConvertTo-ScmPolicyYaml $regBench '_v1' 'windows' $null 'heuristic'
+    Assert-True ($regYaml.Contains("  condition: !equals`n    expected: 1`n    source: !scm.registry`n      key: `"HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Test\\`"`n      name: `"TestValue`"`n")) 'heuristic mode writes the registry condition'
+    Assert-True ($regYaml.Contains('1 of 2 rules read one registry value') -and $regYaml.Contains("V-42 reviewed: False")) 'the policy says how many rules are registry checks and keeps the rest as attestations'
+    Assert-True (-not (ConvertTo-ScmPolicyYaml $regBench '_v1' 'linux' $null 'heuristic').Contains('!scm.registry')) 'a Linux policy drafts no registry check'
     # 2.2.1: classic IOS carries no MachineType pattern (a live 2026.4.1 server reports the
     # hardware model there), so the scope is the vendor alone and -MachineType narrows it.
     $ios = Resolve-NcmScope @(& $mkBench 'Cisco_IOS_Router_NDM_STIG' 'Cisco IOS Router NDM') 'U_Cisco_IOS_Router_Y26M10_STIG.zip' 'auto' '' ''

@@ -120,7 +120,7 @@ import zlib
 
 # One version for the tool, shared by both editions (disa_stig_tool.ps1 carries the
 # same number). It is written into every log file's start-of-run line.
-TOOL_VERSION = "2.2.1"
+TOOL_VERSION = "2.3.0"
 USER_AGENT = f"disa-stig-conversion-tool/{TOOL_VERSION}"
 
 DEFAULT_PORT = 17774
@@ -905,6 +905,73 @@ def scm_probe_lines(probe_id, stig_id, template=None):
         f"      description: {_yq('STIG ' + stig_id + ' manual-review attestation')}",
         f"      script: {_yq(probe)}",
     ]
+
+
+# Registry checks (2.3.0, --mode heuristic). A STIG check that names exactly one
+# HKEY_LOCAL_MACHINE REG_DWORD value with one exact number becomes a real check in the
+# shape SolarWinds' own built-in policies store (read back from a 2026.4.1 server):
+#
+#     !equals
+#     expected: 0
+#     source: !scm.registry
+#       key: HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters\
+#       name: SMB1
+#
+# and, where the STIG also accepts a missing value, an !any of that and !notExists over
+# the same source. Anything else (several values, a range, text, another hive or type)
+# keeps the manual-review attestation. HKEY_CURRENT_USER is left out because the agent
+# does not read the reviewed user's hive.
+_REG_VALUE_RE = re.compile(r"^(?:0x([0-9a-fA-F]{1,8}) ?\(([0-9]{1,10})\)|([0-9]{1,10}))"
+                           r"( ?\(or if the Value Name does not exist\))?$")
+_REG_PATH_RE = re.compile(r"^[A-Za-z0-9 _.\-\\{}()]+$")
+_REG_NAME_RE = re.compile(r"^[A-Za-z0-9 _.\-{}()]+$")
+_REG_FIELDS = (("hive", "Registry Hive:"), ("path", "Registry Path:"), ("name", "Value Name:"),
+               ("type", "Type:"), ("type", "Value Type:"), ("value", "Value:"))
+
+
+def scm_registry_check(check_text):
+    """The registry check a STIG check text states, or None.
+
+    Returns {key, name, expected, allow_missing} only when the text has exactly one
+    Registry Hive (HKEY_LOCAL_MACHINE), Registry Path, Value Name, Type (REG_DWORD) and
+    Value line, and the value is one number (``0x00000001 (1)`` or ``1``, optionally
+    followed by "(or if the Value Name does not exist)").
+    """
+    found = {"hive": [], "path": [], "name": [], "type": [], "value": []}
+    for raw in (check_text or "").split("\n"):
+        line = raw.strip()
+        for field, prefix in _REG_FIELDS:
+            if line.startswith(prefix):
+                found[field].append(line[len(prefix):].strip())
+                break
+    if any(len(v) != 1 for v in found.values()):
+        return None
+    if found["hive"][0] != "HKEY_LOCAL_MACHINE" or found["type"][0] != "REG_DWORD":
+        return None
+    m = _REG_VALUE_RE.match(found["value"][0])
+    if not m:
+        return None
+    expected = int(m.group(2) or m.group(3))
+    if expected > 0xFFFFFFFF or (m.group(1) and int(m.group(1), 16) != expected):
+        return None
+    path = found["path"][0].strip("\\")
+    name = found["name"][0]
+    if not path or not _REG_PATH_RE.match(path) or "\\\\" in path or not _REG_NAME_RE.match(name):
+        return None
+    return {"key": "HKEY_LOCAL_MACHINE\\" + path + "\\", "name": name, "expected": expected,
+            "allow_missing": bool(m.group(4))}
+
+
+def scm_registry_lines(check):
+    """The ``condition:`` block of a rule that reads one registry value."""
+    def source(indent):
+        return [f"{indent}source: !scm.registry",
+                f"{indent}  key: {_yq(check['key'])}",
+                f"{indent}  name: {_yq(check['name'])}"]
+    if not check["allow_missing"]:
+        return ["  condition: !equals", f"    expected: {check['expected']}"] + source("    ")
+    return (["  condition: !any", "    of:", "    - !equals", f"      expected: {check['expected']}"]
+            + source("      ") + ["    - !notExists"] + source("      "))
 
 
 def log_scm_probe_plan(family, template=None, template_path=None, log=None):
@@ -4370,27 +4437,49 @@ def scm_rule_uid(rule, suffix=DEFAULT_SUFFIX):
     return str(uuid.uuid5(uuid.NAMESPACE_URL, "stig2ncm-scm-rule:" + rule["rule_id"] + suffix))
 
 
-def xccdf_to_scm_yaml(benchmark, suffix=DEFAULT_SUFFIX, os_family="windows", probe_template=None):
+def xccdf_to_scm_yaml(benchmark, suffix=DEFAULT_SUFFIX, os_family="windows", probe_template=None,
+                      mode="manual"):
     """Convert one XCCDF benchmark into an importable SCM compliance policy.
 
     ``suffix`` ends the policy name and is part of every uniqueId seed; ``os_family``
     picks the probe from SCM_PROBES (every family uses the same attestation today);
     ``probe_template`` (load_probe_template) replaces the probe's source block.
+    ``mode`` "heuristic" turns a Windows rule whose check text states one exact
+    registry value into a real registry check (scm_registry_check); every other rule,
+    and every rule in any other mode, is the manual-review attestation.
     """
     suffix = validate_suffix(suffix)
     name = scm_policy_name(benchmark, suffix)
     policy_uid = scm_policy_uid(benchmark, suffix)
+    checks = {}
+    if mode == "heuristic" and os_family == "windows":
+        for i, r in enumerate(benchmark["rules"]):
+            found = scm_registry_check(r["check_content"])
+            if found:
+                checks[i] = found
+    total = len(benchmark["rules"])
+    if checks:
+        about = (f"{len(checks)} of {total} rules read one registry value named in the STIG check "
+                 "text and report passed or failed from it; they are drafts, so review a rule "
+                 "before relying on its result. Every other rule is a manual-review attestation: "
+                 "it reports failed, with the STIG check and fix text attached, until an engineer "
+                 "verifies the setting and replaces or disables the rule. Nothing in this policy "
+                 "changes server configuration.")
+    else:
+        about = ("Every rule is a manual-review attestation: it reports failed, with the STIG "
+                 "check and fix text attached, until an engineer verifies the setting and replaces "
+                 "or disables the rule. Nothing in this policy changes server configuration.")
     lines = [
         "!policy",
         f"name: {_yq(name)}",
         f"uniqueId: {policy_uid}",
         "pluginName: SCM",
-        f"description: {_yq('DISA STIG imported by the DISA STIG Conversion Tool from ' + benchmark['source'] + '. Every rule is a manual-review attestation: it reports failed, with the STIG check and fix text attached, until an engineer verifies the setting and replaces or disables the rule. Nothing in this policy changes server configuration.')}",
+        f"description: {_yq('DISA STIG imported by the DISA STIG Conversion Tool from ' + benchmark['source'] + '. ' + about)}",
         "version: 2",
         "builtIn: false",
         "rules:",
     ]
-    for r in benchmark["rules"]:
+    for i, r in enumerate(benchmark["rules"]):
         check = r["check_content"] or (
             f"Machine check (SCAP edition): OVAL definition {r['oval_ref']}. "
             "The manual STIG for this product carries the prose check text."
@@ -4413,11 +4502,23 @@ def xccdf_to_scm_yaml(benchmark, suffix=DEFAULT_SUFFIX, os_family="windows", pro
             f"  description: {_yq(scm_rule_description(r))}",
             f"  remediationDescription: {_yq(r['fix_text'])}",
             f"  checkText: {_yq(check)}",
-            "  condition: !matches",
-            f"    expression: {_yq(probe_id + ' reviewed: True')}",
-        ] + scm_probe_lines(probe_id, r["stig_id"], probe_template)
+        ]
+        if i in checks:
+            # Only validated text reaches the YAML: the key and value name passed a
+            # character allow-list and are JSON-quoted, the expected value is an integer.
+            lines += scm_registry_lines(checks[i])
+            log_event("build", f"{r['vuln_id']}: registry check {checks[i]['key']}"
+                               f"{checks[i]['name']} = {checks[i]['expected']}"
+                               + (" or missing" if checks[i]["allow_missing"] else ""), "debug")
+        else:
+            lines += ["  condition: !matches",
+                      f"    expression: {_yq(probe_id + ' reviewed: True')}",
+                      ] + scm_probe_lines(probe_id, r["stig_id"], probe_template)
     log_event("build", f"SCM policy \"{name}\" uniqueId {policy_uid}: "
-                       f"{len(benchmark['rules'])} manual-review rule(s), OS family {os_family}, "
+                       f"{total - len(checks)} manual-review rule(s)"
+                       + (f", {len(checks)} registry check(s) drafted from the check text"
+                          if mode == "heuristic" else "")
+                       + f", OS family {os_family}, "
                        f"probe {'template ' + probe_template[0] if probe_template else 'default'}")
     return "\n".join(lines) + "\n"
 
@@ -4614,7 +4715,8 @@ def cmd_build(args):
             out = output if output and len(benchmarks) == 1 else \
                 scm_policy_filename(b, stem, suffix)
             # LF in both editions (2.0.0; this edition used to write CRLF on Windows).
-            write_text_file(out, xccdf_to_scm_yaml(b, suffix, family, template))
+            write_text_file(out, xccdf_to_scm_yaml(b, suffix, family, template,
+                                                   getattr(args, "mode", "manual")))
             print(f"wrote {out}: SCM policy \"{scm_policy_name(b, suffix)}\" — "
                   f"{len(b['rules'])} rules")
         print("import with:  disa_stig_tool.py import <same source> --target server …")
@@ -4641,7 +4743,7 @@ def output_ignored(output, count, what):
 
 
 def import_scm_benchmarks(swis, benchmarks, os_info, log=print, suffix=DEFAULT_SUFFIX,
-                          probe_template=None, template_path=None):
+                          probe_template=None, template_path=None, mode="manual"):
     """Convert each benchmark to an SCM policy and import it via ImportPolicy.
 
     Every policy's name, uniqueId and rule uniqueIds are checked first
@@ -4653,11 +4755,14 @@ def import_scm_benchmarks(swis, benchmarks, os_info, log=print, suffix=DEFAULT_S
     scm_collision_check(swis, benchmarks, suffix, log=log)
     entries = []
     for b in benchmarks:
-        yaml_text = xccdf_to_scm_yaml(b, suffix, family, probe_template)
+        yaml_text = xccdf_to_scm_yaml(b, suffix, family, probe_template, mode)
         policy_id, name = import_scm_policy(swis, yaml_text, log=log)
         entries.append((name, policy_id, len(b["rules"])))
         _say(log, "scm", f"imported SCM policy \"{name}\" (PolicyID {policy_id}) — "
-                         f"{len(b['rules'])} manual-review rules")
+                         f"{len(b['rules'])} "
+                         + ("rules (registry checks drafted where the check text allows, "
+                            "the rest manual-review)" if mode == "heuristic" and family == "windows"
+                            else "manual-review rules"))
     for line in scm_import_summary(entries):
         _say(log, "scm", line)
     log_event("scope", f"SCM policies are not assigned by this tool; suggested node query: "
@@ -4972,7 +5077,7 @@ def cmd_import(args):
     print(note)
     if kind == "server":
         import_scm_benchmarks(swis, benchmarks, info, suffix=suffix, probe_template=template,
-                              template_path=template_path)
+                              template_path=template_path, mode=getattr(args, "mode", "manual"))
         return
 
     warning = xml_config_warning(info["where"])
@@ -5056,6 +5161,8 @@ def add_source_args(p):
     p.add_argument("--mode", choices=("manual", "heuristic", "blocks"), default="manual",
                    help="manual: sentinel patterns, every rule flags for review (default). "
                         "heuristic: seed one draft pattern from the STIG check text. "
+                        "For a Windows SCM policy, heuristic drafts a registry check where "
+                        "the check text states one exact HKLM REG_DWORD value. "
                         "blocks: the check text's configuration example blocks become an "
                         "Advanced Config Search (every block must be found, AND).")
     p.add_argument("--pattern-drafts", metavar="FILE",

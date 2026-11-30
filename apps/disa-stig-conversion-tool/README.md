@@ -20,7 +20,7 @@ it is refused, offline `convert` included, until `--vendor` or `--node-where` sa
 nodes it applies to. Earlier builds scoped it to every Cisco node.
 
 The tool ships in **two self-contained single-file editions**, both at version
-**2.2.1** (`TOOL_VERSION` in the Python file, `$script:ToolVersion` in the PowerShell
+**2.3.0** (`TOOL_VERSION` in the Python file, `$script:ToolVersion` in the PowerShell
 file; every run log records it). The Python edition is the reference. For the same input
 and [version suffix](#version-suffix-and-the-upgrade-workflow) both derive the same NCM
 `RuleId`s and `PolicyId`s, the same SCM policy and rule `uniqueId`s, the same report and
@@ -63,6 +63,62 @@ All Code is visible for Code Audit and documentation is available for SWIS calls
 and require acknowledging that imported reports must be checked and that resolution
 falls on Agency application of the DISA STIG standards before the tool opens.
 
+## What changed in 2.3.0
+
+2.3.0 (2026-11-29) makes a generated Windows SCM policy test settings where the STIG
+states them exactly, in both editions. It follows a live comparison on a 2026.4.1 server:
+a Windows 11 workstation under the generated Windows 11 policy reported all 257 rules
+Failed, while reading its registry showed that some of those settings were compliant. An
+attestation rule fails whatever the machine holds, so it is a checklist, not a scan.
+
+- **`--mode heuristic` / `-Mode heuristic` now applies to SCM.** A rule whose check text
+  names exactly one `HKEY_LOCAL_MACHINE` `REG_DWORD` value with one exact number becomes a
+  registry check, in the shape SolarWinds' own built-in policies store (read back from
+  that server with a query, 93 registry rules in the two built-in Windows Server policies):
+
+  ```yaml
+  condition: !equals
+    expected: 1
+    source: !scm.registry
+      key: "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\FVE\\"
+      name: "UseAdvancedStartup"
+  ```
+
+  Where the STIG adds "(or if the Value Name does not exist)", the condition is an `!any`
+  of that `!equals` and a `!notExists` over the same source. The source block is written
+  twice, not shared through a YAML anchor as the built-in policies do.
+- **Everything else stays a manual-review attestation**: several values or paths, a range
+  ("or greater", "or less"), text, a type other than `REG_DWORD`, a hexadecimal and decimal
+  form that disagree, `HKEY_CURRENT_USER` (the agent does not read the reviewed user's
+  hive), a path or value name outside a character allow-list, and every check with no
+  registry block. The default mode (`manual`) and `blocks` generate exactly what 2.2.1 did,
+  and so does a Linux policy in any mode.
+- **The rules are drafts.** The policy description says how many rules read the registry,
+  the run log counts them, and `debug` lists each key, value name and expected number.
+  Check text conditions the parser does not read ("this is NA for ...", applicability to a
+  role) are not modelled, so review a rule before relying on its result. Rule ids, names
+  and counts are the same in every mode, so a `heuristic` import needs its own `--suffix`
+  beside an existing `manual` one.
+- **Command line only.** Both GUIs still generate attestation-only SCM policies.
+- **Verified live on 2026.4.1 (2026-11-30).** Run over the 257 check texts of the
+  Windows 11 STIG V2 R9 policy stored on that server, the generator drafts 92 registry
+  checks (7 of them accept a missing value) and leaves 165 attestations. `ImportPolicy`
+  accepted the generated YAML and the server stored 257 rules and 257 data sources, 92 of
+  them `!scm.registry` (the source written twice for a "may be missing" rule is stored
+  once). Before the import, reading the 92 values on a Windows 11 workstation predicted 26
+  passes and 66 failures; after `AssignToEntity` and `PollNowAndEvaluate`, SCM reported
+  exactly those 26 Passed and 66 Failed, rule for rule, the 165 attestations Failed, and
+  no row in `Orion.PolicyEngine.AssignedRuleError`. **Unverified:** a policy converted
+  from the DISA XCCDF file itself (the trial was rebuilt from the stored check text, so
+  its rule ids are placeholders), any other Windows STIG, and whether a pass is right for
+  a rule whose check text carries an applicability condition.
+
+Also settled live since 2.2.1: a policy from the current build (the Windows Server 2022
+SCAP benchmark, single-quoted probe) evaluated to Failed for all 216 rules on a Windows
+Server 2022 agent node, and the Windows Server 2025 policy did the same for its 291 rules
+on two Windows Server 2025 agent nodes. A node polled over WMI without an agent is marked
+"Agent missing" by SCM and its rules stay Unknown, so assign to the agent-polled node.
+
 ## What changed in 2.2.1
 
 2.2.1 (2026-11-29) changes one default in both editions, after a read-only check of what
@@ -94,11 +150,24 @@ Also observed in that check, none of it changing the tool:
 - Four generated SCM policies (Windows Server 2022 and 2025, Windows 11, and a Windows
   Server 2022 SCAP benchmark) hold one `Orion.PolicyEngine.DataSource` per rule and every
   rule has its condition, check text and fix text.
-- **Still Unverified: the Windows probe's Failed state.** The one assignment found
-  reported every rule Unknown with `scm.PollingError`, "Polling job timeout", because that
-  node's agent was disconnected. That is the case
+- **The Windows probe reports Failed, verified live (2026.4.1, 2026-11-30).** The
+  generated Windows Server 2022 policy (278 rules, imported by a pre-2.0.0 build, so
+  with the double-quoted `Write-Host` probe) was assigned to a Windows Server 2022 node
+  with a connected agent and evaluated on demand. About 90 seconds later
+  `Orion.PolicyEngine.AssignedPolicy` showed 278 evaluated, 278 failed, none passed or
+  unknown, every `Orion.PolicyEngine.AssignedRuleDataSource` row had `Status` 1 (polled),
+  and `Orion.PolicyEngine.AssignedRuleError` held no row for the node. A current-build
+  policy was checked afterwards (see 2.3.0). **Unverified:** any Linux node.
+- **Unknown on the other assignment was a polling failure.** The assignment found before
+  that test, on a node whose agent was disconnected, reported every rule Unknown with
+  `scm.PollingError`, "Polling job timeout". That is the case
   [Why un-reviewed SCM rules show Failed](#why-un-reviewed-scm-rules-show-failed) warns
-  about: Unknown here was a polling failure, not a review state.
+  about: Unknown there was not a review state.
+- **`AssignToEntity` accepted `null` for `data`.** The call was
+  `AssignToEntity(5, <node Uri>, null)` followed by `PollNowAndEvaluate(5, <node Uri>)`,
+  both answering HTTP 200 with `null`, and `Metadata.VerbArgument` on that server lists
+  the same arguments in the same order as the 2026.2 contract. **Unverified:** what the
+  console itself sends as `data`, and whether any other value changes the assignment.
 - Two SolarWinds built-in policies on that server share one rule `UniqueId`, so the
   server does hold the same rule id under two policies. **Unverified:** whether
   `ImportPolicy` accepts such a file, since those policies were not imported by this tool.
@@ -540,7 +609,7 @@ them.
 | `--suffix _vN` | `-Suffix _vN` | Version suffix on every name and id seed (`_v1` by default) |
 | `--scm-probe-template FILE` | `-ScmProbeTemplate FILE` | Replace the SCM attestation probe's source block ([Linux testing](#testing-linux-stigs-in-scm)) |
 | `--config-type` | `-ConfigType` | Config type the rules scan (`Any`, `Running`, `Startup`, ...) |
-| `--mode manual\|heuristic\|blocks` | `-Mode manual\|heuristic\|blocks` | Sentinel, one drafted line, or the check text's configuration example blocks as an Advanced Config Search |
+| `--mode manual\|heuristic\|blocks` | `-Mode manual\|heuristic\|blocks` | Sentinel, one drafted line, or the check text's configuration example blocks as an Advanced Config Search. For a Windows SCM policy, `heuristic` drafts registry checks (2.3.0) |
 | `--pattern-drafts FILE` | `-PatternDrafts FILE` | Patterns per rule id from a reviewed (or generated) pattern-drafts JSON file; they override the mode for the rules named |
 | `--write-pattern-drafts FILE` | `-WritePatternDrafts FILE` | Write the patterns this run produced, with each rule's check text, as a pattern-drafts JSON file to edit and pass back |
 | `--disabled` | `-ImportDisabled` | `ReportStatus` `Disabled`, no caching; honored by convert too |
@@ -802,7 +871,10 @@ for scope/config dependencies, version tracking, and the proposed import journal
 
 A server-OS XCCDF (manual or SCAP) is converted into an SCM compliance policy —
 one `!policy` YAML per benchmark — and imported through `ImportPolicy`. Manual STIGs
-carry no machine checks, so every generated rule is a **manual-review attestation**:
+carry no machine checks, so by default every generated rule is a **manual-review
+attestation** (with `--mode heuristic`, a Windows rule that states one exact registry
+value becomes a real registry check instead; see
+[What changed in 2.3.0](#what-changed-in-230)):
 its condition is a harmless `Write-Host` probe (a single-quoted literal; see
 [Security rules](#security-rules)) that always reports failed, keeping
 the rule an open action item carrying the STIG's check and fix text until an engineer

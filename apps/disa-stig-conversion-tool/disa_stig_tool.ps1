@@ -108,7 +108,7 @@ $ErrorActionPreference = 'Stop'
 
 # One version for the tool, shared by both editions (disa_stig_tool.py carries the
 # same number). It is written into every log file's start-of-run line.
-$script:ToolVersion = '2.2.1'
+$script:ToolVersion = '2.3.0'
 # The parameters this run was started with, for the start-of-run log line.
 $script:BoundAtStart = [ordered]@{}
 foreach ($boundKey in $PSBoundParameters.Keys) { $script:BoundAtStart[$boundKey] = $PSBoundParameters[$boundKey] }
@@ -485,6 +485,59 @@ function Get-ScmProbeLines([string]$ProbeId, [string]$StigId, $Template) {
     return , @('    source: !scm.powershell',
                ('      description: ' + (Y ('STIG ' + $StigId + ' manual-review attestation'))),
                ('      script: ' + (Y ('Write-Host ' + (ConvertTo-PsSingleQuoted ($ProbeId + ' reviewed: False'))))))
+}
+
+# Registry checks (2.3.0, -Mode heuristic), same rules as Python scm_registry_check: a
+# STIG check that names exactly one HKEY_LOCAL_MACHINE REG_DWORD value with one exact
+# number becomes "!equals / expected / source: !scm.registry (key, name)", the shape
+# SolarWinds' own built-in policies store; where the STIG also accepts a missing value
+# it is an !any of that and !notExists over the same source. Anything else keeps the
+# manual-review attestation. HKEY_CURRENT_USER is left out because the agent does not
+# read the reviewed user's hive.
+$script:RegValuePattern = '^(?:0x([0-9a-fA-F]{1,8}) ?\(([0-9]{1,10})\)|([0-9]{1,10}))( ?\(or if the Value Name does not exist\))?$'
+$script:RegPathPattern = '^[A-Za-z0-9 _.\-\\{}()]+$'
+$script:RegNamePattern = '^[A-Za-z0-9 _.\-{}()]+$'
+$script:RegFields = @(@('hive', 'Registry Hive:'), @('path', 'Registry Path:'), @('name', 'Value Name:'),
+                      @('type', 'Type:'), @('type', 'Value Type:'), @('value', 'Value:'))
+
+function Get-ScmRegistryCheck([string]$CheckText) {
+    # @{ Key; Name; Expected; AllowMissing } or $null.
+    $found = @{ hive = New-Object System.Collections.ArrayList; path = New-Object System.Collections.ArrayList
+                name = New-Object System.Collections.ArrayList; type = New-Object System.Collections.ArrayList
+                value = New-Object System.Collections.ArrayList }
+    foreach ($raw in ([string]$CheckText).Split("`n")) {
+        $line = $raw.Trim()
+        foreach ($f in $script:RegFields) {
+            if ($line.StartsWith($f[1], [System.StringComparison]::Ordinal)) {
+                [void]$found[$f[0]].Add($line.Substring($f[1].Length).Trim())
+                break
+            }
+        }
+    }
+    foreach ($k in $found.Keys) { if ($found[$k].Count -ne 1) { return $null } }
+    if ($found.hive[0] -cne 'HKEY_LOCAL_MACHINE' -or $found.type[0] -cne 'REG_DWORD') { return $null }
+    $m = [regex]::Match($found.value[0], $script:RegValuePattern)
+    if (-not $m.Success) { return $null }
+    $dec = $m.Groups[2].Value; if (-not $m.Groups[2].Success) { $dec = $m.Groups[3].Value }
+    $expected = [int64]$dec
+    if ($expected -gt 4294967295) { return $null }
+    if ($m.Groups[1].Success -and [Convert]::ToInt64($m.Groups[1].Value, 16) -ne $expected) { return $null }
+    $path = $found.path[0].Trim('\')
+    $name = $found.name[0]
+    if (-not $path -or $path -cnotmatch $script:RegPathPattern -or $path.Contains('\\') -or
+        $name -cnotmatch $script:RegNamePattern) { return $null }
+    return @{ Key = 'HKEY_LOCAL_MACHINE\' + $path + '\'; Name = $name; Expected = $expected
+              AllowMissing = $m.Groups[4].Success }
+}
+
+function Get-ScmRegistryLines($Check) {
+    # The condition: block of a rule that reads one registry value (Python scm_registry_lines).
+    $src = { param($indent) @("${indent}source: !scm.registry", ("${indent}  key: " + (Y $Check.Key)), ("${indent}  name: " + (Y $Check.Name))) }
+    if (-not $Check.AllowMissing) {
+        return , @(@('  condition: !equals', "    expected: $($Check.Expected)") + (& $src '    '))
+    }
+    return , @(@('  condition: !any', '    of:', '    - !equals', "      expected: $($Check.Expected)") +
+               (& $src '      ') + @('    - !notExists') + (& $src '      '))
 }
 
 function Write-ScmProbePlan([string]$Family, $Template, [string]$TemplatePath, [scriptblock]$Log) {
@@ -1995,17 +2048,37 @@ function Get-ScmRuleDescription($Rule) {
     return ($parts -join "`n`n")
 }
 
-function ConvertTo-ScmPolicyYaml($Benchmark, [string]$Suffix = '_v1', [string]$OsFamily = 'windows', $ProbeTemplate = $null) {
+function ConvertTo-ScmPolicyYaml($Benchmark, [string]$Suffix = '_v1', [string]$OsFamily = 'windows', $ProbeTemplate = $null,
+                                 [string]$RuleMode = 'manual') {
     # $Suffix ends the policy name and seeds every uniqueId; $OsFamily picks the
     # probe from $script:ScmProbes; $ProbeTemplate (Read-ProbeTemplate) replaces the
-    # probe's source block. Same output as Python xccdf_to_scm_yaml.
+    # probe's source block. $RuleMode 'heuristic' turns a Windows rule whose check text
+    # states one exact registry value into a real registry check; every other rule is
+    # the manual-review attestation. Same output as Python xccdf_to_scm_yaml.
     $Suffix = Test-Suffix $Suffix
     $name = Get-ScmPolicyName $Benchmark $Suffix
     $uid = Get-ScmPolicyUniqueId $Benchmark $Suffix
-    $desc = 'DISA STIG imported by the DISA STIG Conversion Tool from ' + $Benchmark.Source +
-        '. Every rule is a manual-review attestation: it reports failed, with the STIG ' +
-        'check and fix text attached, until an engineer verifies the setting and replaces ' +
-        'or disables the rule. Nothing in this policy changes server configuration.'
+    $ruleList = @($Benchmark.Rules)
+    $checks = @{}
+    if ($RuleMode -eq 'heuristic' -and $OsFamily -eq 'windows') {
+        for ($i = 0; $i -lt $ruleList.Count; $i++) {
+            $hit = Get-ScmRegistryCheck $ruleList[$i].CheckContent
+            if ($hit) { $checks[$i] = $hit }
+        }
+    }
+    if ($checks.Count -gt 0) {
+        $about = "$($checks.Count) of $($ruleList.Count) rules read one registry value named in the STIG check " +
+            'text and report passed or failed from it; they are drafts, so review a rule ' +
+            'before relying on its result. Every other rule is a manual-review attestation: ' +
+            'it reports failed, with the STIG check and fix text attached, until an engineer ' +
+            'verifies the setting and replaces or disables the rule. Nothing in this policy ' +
+            'changes server configuration.'
+    } else {
+        $about = 'Every rule is a manual-review attestation: it reports failed, with the STIG ' +
+            'check and fix text attached, until an engineer verifies the setting and replaces ' +
+            'or disables the rule. Nothing in this policy changes server configuration.'
+    }
+    $desc = 'DISA STIG imported by the DISA STIG Conversion Tool from ' + $Benchmark.Source + '. ' + $about
     $lines = New-Object System.Collections.ArrayList
     [void]$lines.Add('!policy')
     [void]$lines.Add('name: ' + (Y $name))
@@ -2015,7 +2088,8 @@ function ConvertTo-ScmPolicyYaml($Benchmark, [string]$Suffix = '_v1', [string]$O
     [void]$lines.Add('version: 2')
     [void]$lines.Add('builtIn: false')
     [void]$lines.Add('rules:')
-    foreach ($r in $Benchmark.Rules) {
+    for ($ri = 0; $ri -lt $ruleList.Count; $ri++) {
+        $r = $ruleList[$ri]
         $check = $r.CheckContent
         if (-not $check -and $r.OvalRef) {
             $check = "Machine check (SCAP edition): OVAL definition $($r.OvalRef). " +
@@ -2041,12 +2115,22 @@ function ConvertTo-ScmPolicyYaml($Benchmark, [string]$Suffix = '_v1', [string]$O
         # expand ($(...), $var) or escape (backtick or ") inside the script source.
         # A probe template receives the same validated id, inside a quoted scalar only.
         $probeId = Get-ScmProbeId $r.VulnId $r.RuleId
-        [void]$lines.Add('  condition: !matches')
-        [void]$lines.Add('    expression: ' + (Y ($probeId + ' reviewed: True')))
-        foreach ($probeLine in (Get-ScmProbeLines $probeId $r.StigId $ProbeTemplate)) { [void]$lines.Add($probeLine) }
+        if ($checks.ContainsKey($ri)) {
+            # Only validated text reaches the YAML: the key and value name passed a
+            # character allow-list and are JSON-quoted, the expected value is an integer.
+            $c = $checks[$ri]
+            foreach ($regLine in (Get-ScmRegistryLines $c)) { [void]$lines.Add($regLine) }
+            $tail = ''; if ($c.AllowMissing) { $tail = ' or missing' }
+            Write-ToolLog build debug "$($r.VulnId): registry check $($c.Key)$($c.Name) = $($c.Expected)$tail"
+        } else {
+            [void]$lines.Add('  condition: !matches')
+            [void]$lines.Add('    expression: ' + (Y ($probeId + ' reviewed: True')))
+            foreach ($probeLine in (Get-ScmProbeLines $probeId $r.StigId $ProbeTemplate)) { [void]$lines.Add($probeLine) }
+        }
     }
     $probeShown = 'default'; if ($ProbeTemplate) { $probeShown = 'template ' + $ProbeTemplate[0] }
-    Write-ToolLog build info ("SCM policy `"$name`" uniqueId ${uid}: $(@($Benchmark.Rules).Count) manual-review rule(s), " +
+    $drafted = ''; if ($RuleMode -eq 'heuristic') { $drafted = ", $($checks.Count) registry check(s) drafted from the check text" }
+    Write-ToolLog build info ("SCM policy `"$name`" uniqueId ${uid}: $($ruleList.Count - $checks.Count) manual-review rule(s)$drafted, " +
         "OS family $OsFamily, probe $probeShown")
     return ($lines -join "`n") + "`n"
 }
@@ -2059,12 +2143,13 @@ $script:ScmPolicySuffix = '.scm-policy.yaml'
 $script:LegacyScmPolicySuffix = '.scm-profile'
 $script:ScmInputPattern = '\.(yaml|yml|scm-profile)$'
 
-function Write-ScmPolicyFile($Benchmark, [string]$Folder, [string]$Suffix = '_v1', [string]$OsFamily = 'windows', $ProbeTemplate = $null) {
+function Write-ScmPolicyFile($Benchmark, [string]$Folder, [string]$Suffix = '_v1', [string]$OsFamily = 'windows', $ProbeTemplate = $null,
+                             [string]$RuleMode = 'manual') {
     # The version suffix is part of the file name, so a _v2 conversion does not
     # overwrite the _v1 file.
     $base = $Benchmark.BenchmarkId; if (-not $base) { $base = $Benchmark.Title }
     $out = Join-Path $Folder (Get-SafeFileName ($base + $Suffix) $script:ScmPolicySuffix)
-    return Write-GeneratedFile $out (ConvertTo-ScmPolicyYaml $Benchmark $Suffix $OsFamily $ProbeTemplate)
+    return Write-GeneratedFile $out (ConvertTo-ScmPolicyYaml $Benchmark $Suffix $OsFamily $ProbeTemplate $RuleMode)
 }
 
 function Test-ScmPolicyText([string]$Text) {
@@ -3788,12 +3873,14 @@ function Import-ScmPolicyYaml($Conn, [string]$Yaml, [scriptblock]$Log) {
 }
 
 function Import-ScmBenchmark($Conn, $Benchmark, [scriptblock]$Log, [string]$Suffix = '_v1',
-                             [string]$OsFamily = 'windows', $ProbeTemplate = $null) {
+                             [string]$OsFamily = 'windows', $ProbeTemplate = $null, [string]$RuleMode = 'manual') {
     # Callers run Test-ScmCollision for the whole batch first, so a collision refuses
     # before any policy is created; Import-ScmPolicyYaml still checks name/uniqueId.
-    $yaml = ConvertTo-ScmPolicyYaml $Benchmark $Suffix $OsFamily $ProbeTemplate
+    $yaml = ConvertTo-ScmPolicyYaml $Benchmark $Suffix $OsFamily $ProbeTemplate $RuleMode
     $result = Import-ScmPolicyYaml $Conn $yaml $Log
-    Send-Log $Log 'scm' 'info' "[SCM] imported policy ""$($result.Name)"" (PolicyID $($result.PolicyId)) - $($Benchmark.Rules.Count) manual-review rules"
+    $kind = 'manual-review rules'
+    if ($RuleMode -eq 'heuristic' -and $OsFamily -eq 'windows') { $kind = 'rules (registry checks drafted where the check text allows, the rest manual-review)' }
+    Send-Log $Log 'scm' 'info' "[SCM] imported policy ""$($result.Name)"" (PolicyID $($result.PolicyId)) - $($Benchmark.Rules.Count) $kind"
     return $result
 }
 
@@ -4529,7 +4616,7 @@ function Invoke-CliRun {
                 $family = Get-ScmOsFamily $benchmarks $p
                 Write-ScmProbePlan $family $template $ScmProbeTemplate $log
                 foreach ($b in $benchmarks) {
-                    $out = Write-ScmPolicyFile $b $folder $runSuffix $family $template
+                    $out = Write-ScmPolicyFile $b $folder $runSuffix $family $template $Mode
                     Write-Host "[SCM] wrote $out - $($b.Rules.Count) rules"
                 }
             } else {
@@ -4581,7 +4668,7 @@ function Invoke-CliRun {
                 Test-ScmCollision $conn $benchmarks $runSuffix $log
                 $entries = New-Object System.Collections.ArrayList
                 foreach ($b in $benchmarks) {
-                    $r = Import-ScmBenchmark $conn $b $log $runSuffix $family $template
+                    $r = Import-ScmBenchmark $conn $b $log $runSuffix $family $template $Mode
                     [void]$entries.Add(@{ Name = $r.Name; PolicyId = $r.PolicyId; Rules = @($b.Rules).Count })
                     Write-Host "SUCCESS [SCM] `"$($r.Name)`" (PolicyID $($r.PolicyId)) - $(@($b.Rules).Count) rules defined" -ForegroundColor Green
                 }
