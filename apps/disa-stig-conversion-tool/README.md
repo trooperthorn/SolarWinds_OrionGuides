@@ -20,7 +20,7 @@ it is refused, offline `convert` included, until `--vendor` or `--node-where` sa
 nodes it applies to. Earlier builds scoped it to every Cisco node.
 
 The tool ships in **two self-contained single-file editions**, both at version
-**2.2.0** (`TOOL_VERSION` in the Python file, `$script:ToolVersion` in the PowerShell
+**2.3.0** (`TOOL_VERSION` in the Python file, `$script:ToolVersion` in the PowerShell
 file; every run log records it). The Python edition is the reference. For the same input
 and [version suffix](#version-suffix-and-the-upgrade-workflow) both derive the same NCM
 `RuleId`s and `PolicyId`s, the same SCM policy and rule `uniqueId`s, the same report and
@@ -62,6 +62,166 @@ Both GUIs open with a disclaimer — *"This is not built by SolarWinds Inc. or D
 All Code is visible for Code Audit and documentation is available for SWIS calls."* —
 and require acknowledging that imported reports must be checked and that resolution
 falls on Agency application of the DISA STIG standards before the tool opens.
+
+## What changed in 2.3.0
+
+2.3.0 (2026-11-29) makes a generated Windows SCM policy test settings where the STIG
+states them exactly, in both editions. It follows a live comparison on a 2026.4.1 server:
+a Windows 11 workstation under the generated Windows 11 policy reported all 257 rules
+Failed, while reading its registry showed that some of those settings were compliant. An
+attestation rule fails whatever the machine holds, so it is a checklist, not a scan.
+
+- **`--mode heuristic` / `-Mode heuristic` now applies to SCM.** A rule whose check text
+  names exactly one `HKEY_LOCAL_MACHINE` `REG_DWORD` value with one exact number becomes a
+  registry check, in the shape SolarWinds' own built-in policies store (read back from
+  that server with a query, 93 registry rules in the two built-in Windows Server policies):
+
+  ```yaml
+  condition: !equals
+    expected: 1
+    source: !scm.registry
+      key: "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\FVE\\"
+      name: "UseAdvancedStartup"
+  ```
+
+  Where the STIG adds "(or if the Value Name does not exist)", the condition is an `!any`
+  of that `!equals` and a `!notExists` over the same source. The source block is written
+  twice, not shared through a YAML anchor as the built-in policies do.
+- **Everything else stays a manual-review attestation**: several values or paths, a range
+  ("or greater", "or less"), text, a type other than `REG_DWORD`, a hexadecimal and decimal
+  form that disagree, `HKEY_CURRENT_USER` (the agent does not read the reviewed user's
+  hive), a path or value name outside a character allow-list, a check text that says
+  where the requirement is not applicable (the word `NA` or "not applicable", as in "It is
+  NA for other systems"), and every check with no registry block. One registry read cannot
+  tell a domain controller from a member server or Server Core from Desktop Experience, so
+  such a rule would report Failed on a node the STIG excludes. The default mode (`manual`) and `blocks` generate exactly what 2.2.1 did,
+  and so does a Linux policy in any mode.
+- **The rules are drafts.** The policy description says how many rules read the registry,
+  the run log counts them, and `debug` lists each key, value name and expected number.
+  A rule whose text states a "not applicable" condition is left as an attestation, but an
+  exception worded another way (a documented approval, a prerequisite feature) is not
+  recognized, so review a rule before relying on its result. Rule ids, names
+  and counts are the same in every mode, so a `heuristic` import needs its own `--suffix`
+  beside an existing `manual` one.
+- **A SCAP Benchmark edition no longer shares SCM ids with the manual STIG.** DISA
+  publishes both editions of a product under one benchmark id and the same rule ids, and
+  the SCM `uniqueId` seeds used only those. The Windows Server 2022 manual STIG converted
+  with `_v1` therefore carried the policy `uniqueId` of the Windows Server 2022 SCAP
+  Benchmark policy already imported with `_v1` on the test server, and 213 of that
+  policy's 216 rule `uniqueId`s. A SCAP edition now seeds on `stig2ncm-scm-scap:` and
+  `stig2ncm-scm-scap-rule:`; a manual STIG keeps `stig2ncm-scm:` and
+  `stig2ncm-scm-rule:`, so its ids are what earlier builds generated. Consequence: a SCAP
+  Benchmark policy imported by an earlier build is not recognized by id any more, only by
+  its name, and a manual STIG import under the same suffix still finds that older
+  policy's ids on the server and is refused until one of the two uses another suffix or
+  the older policy is removed. The NCM ids are unchanged. **Unverified:** what
+  `ImportPolicy` does with a `uniqueId` that already exists; the clash was found by
+  comparing ids, not by importing.
+- **Command line only.** Both GUIs still generate attestation-only SCM policies.
+- **Verified live on 2026.4.1 (2026-11-30).** Run over the 257 check texts of the
+  Windows 11 STIG V2 R9 policy stored on that server, the generator drafts 92 registry
+  checks (7 of them accept a missing value) and leaves 165 attestations. `ImportPolicy`
+  accepted the generated YAML and the server stored 257 rules and 257 data sources, 92 of
+  them `!scm.registry` (the source written twice for a "may be missing" rule is stored
+  once). Before the import, reading the 92 values on a Windows 11 workstation predicted 26
+  passes and 66 failures; after `AssignToEntity` and `PollNowAndEvaluate`, SCM reported
+  exactly those 26 Passed and 66 Failed, rule for rule, the 165 attestations Failed, and
+  no row in `Orion.PolicyEngine.AssignedRuleError`. That trial ran before the "not
+  applicable" exclusion was added; with it, the same 257 check texts draft 81 registry
+  checks (6 accept a missing value), a subset of the 92 that were evaluated.
+- **Converted from the DISA packages (2026-11-30).** The Windows Server 2022
+  STIG V2 R10 XCCDF file drafts 69 registry checks out of 278 rules, and the Windows
+  Server 2025 STIG V1 R3 file drafts 65 out of 291; 5 in each accept a missing value. A
+  second, looser reading of the hive, path, value name and number in each check text
+  agreed with every draft. Before the exclusion the counts were 86 and 79: the 17 and 14
+  rules now left as attestations apply only to domain controllers, only to member
+  servers, only to Desktop Experience installations, or carry another stated exception.
+- **The Windows Server 2022 conversion, verified live on 2026.4.1 (2026-11-30).**
+  Converted with `--suffix _v2`, the policy was accepted by `ImportPolicy` and stored as
+  278 rules, 69 of them `!scm.registry`. Assigned to three Windows Server 2022 agent nodes
+  and evaluated, it reported 22, 20 and 22 registry rules Passed and 47, 49 and 47 Failed,
+  all 209 attestations Failed on each node, and no row in
+  `Orion.PolicyEngine.AssignedRuleError`. Each of the 207 registry verdicts was compared
+  with the value the agent collected for that rule
+  (`Orion.SCM.Results.ElementMetadata` joined to `Orion.SCM.Results.ElementContents`) and
+  all 207 agree: a collected number equal to the expected one passed, any other number
+  failed, and a missing key or value failed unless the STIG accepts a missing value, in
+  which case it passed (5 rules on each node). Most failures, 42 or 43 per node, were a
+  key or value that does not exist.
+- **The Windows Server 2025 conversion, verified live the same way (2026-11-30).**
+  Converted with `--suffix _v2`, it was stored as 291 rules, 65 of them `!scm.registry`.
+  On two Windows Server 2025 agent nodes it reported 18 registry rules Passed and 47
+  Failed on each, all 226 attestations Failed, and no row in
+  `Orion.PolicyEngine.AssignedRuleError`. All 130 registry verdicts agree with the
+  collected values, including the 5 rules per node that passed on a missing value; 42 of
+  the failures per node were a key or value that does not exist.
+- **Unverified for both server policies:** the collected values against a direct registry
+  read on those servers (the Windows 11 trial above had one; here the account running the
+  check had no remote registry access), and any other Windows STIG.
+
+Also settled live since 2.2.1: a policy from the current build (the Windows Server 2022
+SCAP benchmark, single-quoted probe) evaluated to Failed for all 216 rules on a Windows
+Server 2022 agent node, and the Windows Server 2025 policy did the same for its 291 rules
+on two Windows Server 2025 agent nodes. A node polled over WMI without an agent is marked
+"Agent missing" by SCM and its rules stay Unknown, so assign to the agent-polled node.
+
+## What changed in 2.2.1
+
+2.2.1 (2026-11-29) changes one default in both editions, after a read-only check of what
+earlier imports left on a live 2026.4.1 server.
+
+- **A classic Cisco IOS STIG is scoped by Vendor alone, with a warning.** The Tentative
+  `MachineType LIKE '%IOS%'` pattern is gone. On that server the two classic IOS nodes
+  report the hardware model as `MachineType` (`Cisco 1941K9` for a 1941 router,
+  `Catalyst 37xx Stack` for a 3750-X stack), not the operating system, so `%IOS%` selected
+  no node. The scope is now `(Vendor = 'Cisco')`, and every run logs a warning that this
+  reaches routers and switches alike and names `--machine-type` / `-MachineType` (for
+  example `'Cisco 19%'`) or `--node-where` as the way to narrow it. This is also what an
+  API import stored before: the server rebuilds the SQL from the typed criteria and
+  dropped the `MachineType` condition. The IOS-XE, IOS-XR, NX-OS and ASA patterns are
+  unchanged and still Tentative, because that server has no such device.
+- **Consequence to plan for.** A Router STIG imported with the default scope is evaluated
+  against Cisco switches too. On the checked server both IOS Router reports ran against
+  the 3750-X stack as well as the router.
+
+Also observed in that check, none of it changing the tool:
+
+- All six IOS Router reports of 2.1.0's three-mode import (`_v1`, `_v2`, `_v3`) were still
+  enabled and cached, 35 NDM and 92 RTR rules each, 381 tool-owned rules with none
+  orphaned. `Cirrus.PolicyRules.Pattern` is empty for a blocks-mode rule, whose patterns
+  are multi-line, so an empty `Pattern` column is not a missing pattern.
+- Heuristic and blocks rules pass or fail on the STIG's example values (`logging x.x.x.x`,
+  `router bgp xx`, `ip vrf CUST1`), as the drafts notes say. Their results are not
+  compliance results until the patterns are reviewed.
+- Four generated SCM policies (Windows Server 2022 and 2025, Windows 11, and a Windows
+  Server 2022 SCAP benchmark) hold one `Orion.PolicyEngine.DataSource` per rule and every
+  rule has its condition, check text and fix text.
+- **The Windows probe reports Failed, verified live (2026.4.1, 2026-11-30).** The
+  generated Windows Server 2022 policy (278 rules, imported by a pre-2.0.0 build, so
+  with the double-quoted `Write-Host` probe) was assigned to a Windows Server 2022 node
+  with a connected agent and evaluated on demand. About 90 seconds later
+  `Orion.PolicyEngine.AssignedPolicy` showed 278 evaluated, 278 failed, none passed or
+  unknown, every `Orion.PolicyEngine.AssignedRuleDataSource` row had `Status` 1 (polled),
+  and `Orion.PolicyEngine.AssignedRuleError` held no row for the node. A current-build
+  policy was checked afterwards (see 2.3.0). **Unverified:** any Linux node.
+- **Unknown on the other assignment was a polling failure.** The assignment found before
+  that test, on a node whose agent was disconnected, reported every rule Unknown with
+  `scm.PollingError`, "Polling job timeout". That is the case
+  [Why un-reviewed SCM rules show Failed](#why-un-reviewed-scm-rules-show-failed) warns
+  about: Unknown there was not a review state.
+- **`AssignToEntity` accepted `null` for `data`.** The call was
+  `AssignToEntity(5, <node Uri>, null)` followed by `PollNowAndEvaluate(5, <node Uri>)`,
+  both answering HTTP 200 with `null`, and `Metadata.VerbArgument` on that server lists
+  the same arguments in the same order as the 2026.2 contract. **Unverified:** what the
+  console itself sends as `data`, and whether any other value changes the assignment.
+- Two SolarWinds built-in policies on that server share one rule `UniqueId`, so the
+  server does hold the same rule id under two policies. **Unverified:** whether
+  `ImportPolicy` accepts such a file, since those policies were not imported by this tool.
+- The SWIS endpoint on 17774 answered an unauthenticated request with
+  `WWW-Authenticate: Basic realm="SWIS", Bearer realm="SWIS"`, and a Bearer token was
+  accepted for queries and for the Invoke calls of this check, which is the header
+  `--api-token` / `-ApiToken` sends. The check itself used direct SWIS calls, not the
+  tool's own sign-in, so the tool's token path was not exercised by it.
 
 ## What changed in 2.2.0
 
@@ -497,7 +657,7 @@ them.
 | `--suffix _vN` | `-Suffix _vN` | Version suffix on every name and id seed (`_v1` by default) |
 | `--scm-probe-template FILE` | `-ScmProbeTemplate FILE` | Replace the SCM attestation probe's source block ([Linux testing](#testing-linux-stigs-in-scm)) |
 | `--config-type` | `-ConfigType` | Config type the rules scan (`Any`, `Running`, `Startup`, ...) |
-| `--mode manual\|heuristic\|blocks` | `-Mode manual\|heuristic\|blocks` | Sentinel, one drafted line, or the check text's configuration example blocks as an Advanced Config Search |
+| `--mode manual\|heuristic\|blocks` | `-Mode manual\|heuristic\|blocks` | Sentinel, one drafted line, or the check text's configuration example blocks as an Advanced Config Search. For a Windows SCM policy, `heuristic` drafts registry checks (2.3.0) |
 | `--pattern-drafts FILE` | `-PatternDrafts FILE` | Patterns per rule id from a reviewed (or generated) pattern-drafts JSON file; they override the mode for the rules named |
 | `--write-pattern-drafts FILE` | `-WritePatternDrafts FILE` | Write the patterns this run produced, with each rule's check text, as a pattern-drafts JSON file to edit and pass back |
 | `--disabled` | `-ImportDisabled` | `ReportStatus` `Disabled`, no caching; honored by convert too |
@@ -559,11 +719,18 @@ decided like this, in both editions:
    | IOS-XR | `ios xr`, `ios-xr`, `iosxr` | `MachineType LIKE '%IOS-XR%'` |
    | NX-OS | `nx os`, `nx-os`, `nxos` | `MachineType LIKE '%NX-OS%'` |
    | ASA | `asa` as a word | `MachineType LIKE '%ASA%'` |
-   | IOS (classic, only when none of the above match) | `ios` as a word | `MachineType LIKE '%IOS%'` |
+   | IOS (classic, only when none of the above match) | `ios` as a word | none: Vendor only, with a warning (2.2.1) |
+
+   **Classic IOS (2.2.1, observed on a 2026.4.1 server).** Its classic IOS nodes report
+   the hardware model as `MachineType` (`Cisco 1941K9`, `Catalyst 37xx Stack`), so the
+   earlier `%IOS%` matched no node and was removed. A classic IOS STIG is scoped to
+   `(Vendor = 'Cisco')`, which reaches every Cisco router and switch; the run warns and
+   `--machine-type` with a hardware model (`'Cisco 19%'`) or `--node-where` narrows it.
 
    **Tentative: MachineType values to be verified against a live server.** Nothing in
-   this repository records what `Orion.Nodes.MachineType` holds for these platforms, and
-   `%IOS%` also matches any `MachineType` containing IOS-XE or IOS-XR. The import logs
+   this repository records what `Orion.Nodes.MachineType` holds for the other four
+   platforms, and the classic IOS observation suggests it may be a hardware model there
+   too. The import logs
    the `MachineType` values the vendor's nodes report (up to 25, with counts), which is
    the check. A Cisco STIG whose platform is not recognized (Cisco ISE, for example), or
    a package whose benchmarks name different platforms, is refused rather than scoped to
@@ -752,7 +919,10 @@ for scope/config dependencies, version tracking, and the proposed import journal
 
 A server-OS XCCDF (manual or SCAP) is converted into an SCM compliance policy —
 one `!policy` YAML per benchmark — and imported through `ImportPolicy`. Manual STIGs
-carry no machine checks, so every generated rule is a **manual-review attestation**:
+carry no machine checks, so by default every generated rule is a **manual-review
+attestation** (with `--mode heuristic`, a Windows rule that states one exact registry
+value becomes a real registry check instead; see
+[What changed in 2.3.0](#what-changed-in-230)):
 its condition is a harmless `Write-Host` probe (a single-quoted literal; see
 [Security rules](#security-rules)) that always reports failed, keeping
 the rule an open action item carrying the STIG's check and fix text until an engineer

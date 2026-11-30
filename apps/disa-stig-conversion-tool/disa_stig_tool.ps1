@@ -108,7 +108,7 @@ $ErrorActionPreference = 'Stop'
 
 # One version for the tool, shared by both editions (disa_stig_tool.py carries the
 # same number). It is written into every log file's start-of-run line.
-$script:ToolVersion = '2.2.0'
+$script:ToolVersion = '2.3.0'
 # The parameters this run was started with, for the start-of-run log line.
 $script:BoundAtStart = [ordered]@{}
 foreach ($boundKey in $PSBoundParameters.Keys) { $script:BoundAtStart[$boundKey] = $PSBoundParameters[$boundKey] }
@@ -485,6 +485,63 @@ function Get-ScmProbeLines([string]$ProbeId, [string]$StigId, $Template) {
     return , @('    source: !scm.powershell',
                ('      description: ' + (Y ('STIG ' + $StigId + ' manual-review attestation'))),
                ('      script: ' + (Y ('Write-Host ' + (ConvertTo-PsSingleQuoted ($ProbeId + ' reviewed: False'))))))
+}
+
+# Registry checks (2.3.0, -Mode heuristic), same rules as Python scm_registry_check: a
+# STIG check that names exactly one HKEY_LOCAL_MACHINE REG_DWORD value with one exact
+# number becomes "!equals / expected / source: !scm.registry (key, name)", the shape
+# SolarWinds' own built-in policies store; where the STIG also accepts a missing value
+# it is an !any of that and !notExists over the same source. Anything else keeps the
+# manual-review attestation. HKEY_CURRENT_USER is left out because the agent does not
+# read the reviewed user's hive.
+$script:RegValuePattern = '^(?:0x([0-9a-fA-F]{1,8}) ?\(([0-9]{1,10})\)|([0-9]{1,10}))( ?\(or if the Value Name does not exist\))?$'
+$script:RegPathPattern = '^[A-Za-z0-9 _.\-\\{}()]+$'
+$script:RegNamePattern = '^[A-Za-z0-9 _.\-{}()]+$'
+$script:RegNaPattern = '\bNA\b|[Nn]ot [Aa]pplicable'
+$script:RegFields = @(@('hive', 'Registry Hive:'), @('path', 'Registry Path:'), @('name', 'Value Name:'),
+                      @('type', 'Type:'), @('type', 'Value Type:'), @('value', 'Value:'))
+
+function Get-ScmRegistryCheck([string]$CheckText) {
+    # @{ Key; Name; Expected; AllowMissing } or $null. A text that says where the
+    # requirement is not applicable returns $null: one registry read cannot tell whether
+    # the node is in the applicable group, so it would report a failure there.
+    if ([string]$CheckText -cmatch $script:RegNaPattern) { return $null }
+    $found = @{ hive = New-Object System.Collections.ArrayList; path = New-Object System.Collections.ArrayList
+                name = New-Object System.Collections.ArrayList; type = New-Object System.Collections.ArrayList
+                value = New-Object System.Collections.ArrayList }
+    foreach ($raw in ([string]$CheckText).Split("`n")) {
+        $line = $raw.Trim()
+        foreach ($f in $script:RegFields) {
+            if ($line.StartsWith($f[1], [System.StringComparison]::Ordinal)) {
+                [void]$found[$f[0]].Add($line.Substring($f[1].Length).Trim())
+                break
+            }
+        }
+    }
+    foreach ($k in $found.Keys) { if ($found[$k].Count -ne 1) { return $null } }
+    if ($found.hive[0] -cne 'HKEY_LOCAL_MACHINE' -or $found.type[0] -cne 'REG_DWORD') { return $null }
+    $m = [regex]::Match($found.value[0], $script:RegValuePattern)
+    if (-not $m.Success) { return $null }
+    $dec = $m.Groups[2].Value; if (-not $m.Groups[2].Success) { $dec = $m.Groups[3].Value }
+    $expected = [int64]$dec
+    if ($expected -gt 4294967295) { return $null }
+    if ($m.Groups[1].Success -and [Convert]::ToInt64($m.Groups[1].Value, 16) -ne $expected) { return $null }
+    $path = $found.path[0].Trim('\')
+    $name = $found.name[0]
+    if (-not $path -or $path -cnotmatch $script:RegPathPattern -or $path.Contains('\\') -or
+        $name -cnotmatch $script:RegNamePattern) { return $null }
+    return @{ Key = 'HKEY_LOCAL_MACHINE\' + $path + '\'; Name = $name; Expected = $expected
+              AllowMissing = $m.Groups[4].Success }
+}
+
+function Get-ScmRegistryLines($Check) {
+    # The condition: block of a rule that reads one registry value (Python scm_registry_lines).
+    $src = { param($indent) @("${indent}source: !scm.registry", ("${indent}  key: " + (Y $Check.Key)), ("${indent}  name: " + (Y $Check.Name))) }
+    if (-not $Check.AllowMissing) {
+        return , @(@('  condition: !equals', "    expected: $($Check.Expected)") + (& $src '    '))
+    }
+    return , @(@('  condition: !any', '    of:', '    - !equals', "      expected: $($Check.Expected)") +
+               (& $src '      ') + @('    - !notExists') + (& $src '      '))
 }
 
 function Write-ScmProbePlan([string]$Family, $Template, [string]$TemplatePath, [scriptblock]$Log) {
@@ -1154,13 +1211,25 @@ function Get-NcmPolicyId($Benchmark, [string]$Suffix = '_v1') {
     return Get-DeterministicGuid ('stig2ncm-policy:' + $key + $Suffix)
 }
 
-function Get-ScmPolicyUniqueId($Benchmark, [string]$Suffix = '_v1') {
-    $key = $Benchmark.BenchmarkId; if (-not $key) { $key = $Benchmark.Title }
-    return Get-DeterministicGuid ('stig2ncm-scm:' + $key + $Suffix)
+function Test-ScmScap($Benchmark) {
+    # True for a SCAP Benchmark edition (Python scm_is_scap). DISA publishes it under the
+    # same benchmark id and rule ids as the manual STIG, so its SCM ids take their own
+    # seed: with one shared seed the two editions of one product, converted with the same
+    # suffix, carried the same policy uniqueId and nearly all the same rule uniqueIds.
+    # A benchmark with no Edition field (a policy read back from an SCM YAML file) is not one.
+    if (-not (Test-RuleField $Benchmark 'Edition')) { return $false }
+    return ((Get-DedupeEdition $Benchmark) -eq 'scap')
 }
 
-function Get-ScmRuleUniqueId($Rule, [string]$Suffix = '_v1') {
-    return Get-DeterministicGuid ('stig2ncm-scm-rule:' + $Rule.RuleId + $Suffix)
+function Get-ScmPolicyUniqueId($Benchmark, [string]$Suffix = '_v1') {
+    $key = $Benchmark.BenchmarkId; if (-not $key) { $key = $Benchmark.Title }
+    $seed = 'stig2ncm-scm:'; if (Test-ScmScap $Benchmark) { $seed = 'stig2ncm-scm-scap:' }
+    return Get-DeterministicGuid ($seed + $key + $Suffix)
+}
+
+function Get-ScmRuleUniqueId($Rule, [string]$Suffix = '_v1', [bool]$Scap = $false) {
+    $seed = 'stig2ncm-scm-rule:'; if ($Scap) { $seed = 'stig2ncm-scm-scap-rule:' }
+    return Get-DeterministicGuid ($seed + $Rule.RuleId + $Suffix)
 }
 
 function Get-ScmPolicyName($Benchmark, [string]$Suffix = '_v1') {
@@ -1995,17 +2064,38 @@ function Get-ScmRuleDescription($Rule) {
     return ($parts -join "`n`n")
 }
 
-function ConvertTo-ScmPolicyYaml($Benchmark, [string]$Suffix = '_v1', [string]$OsFamily = 'windows', $ProbeTemplate = $null) {
+function ConvertTo-ScmPolicyYaml($Benchmark, [string]$Suffix = '_v1', [string]$OsFamily = 'windows', $ProbeTemplate = $null,
+                                 [string]$RuleMode = 'manual') {
     # $Suffix ends the policy name and seeds every uniqueId; $OsFamily picks the
     # probe from $script:ScmProbes; $ProbeTemplate (Read-ProbeTemplate) replaces the
-    # probe's source block. Same output as Python xccdf_to_scm_yaml.
+    # probe's source block. $RuleMode 'heuristic' turns a Windows rule whose check text
+    # states one exact registry value into a real registry check; every other rule is
+    # the manual-review attestation. Same output as Python xccdf_to_scm_yaml.
     $Suffix = Test-Suffix $Suffix
     $name = Get-ScmPolicyName $Benchmark $Suffix
     $uid = Get-ScmPolicyUniqueId $Benchmark $Suffix
-    $desc = 'DISA STIG imported by the DISA STIG Conversion Tool from ' + $Benchmark.Source +
-        '. Every rule is a manual-review attestation: it reports failed, with the STIG ' +
-        'check and fix text attached, until an engineer verifies the setting and replaces ' +
-        'or disables the rule. Nothing in this policy changes server configuration.'
+    $scap = Test-ScmScap $Benchmark
+    $ruleList = @($Benchmark.Rules)
+    $checks = @{}
+    if ($RuleMode -eq 'heuristic' -and $OsFamily -eq 'windows') {
+        for ($i = 0; $i -lt $ruleList.Count; $i++) {
+            $hit = Get-ScmRegistryCheck $ruleList[$i].CheckContent
+            if ($hit) { $checks[$i] = $hit }
+        }
+    }
+    if ($checks.Count -gt 0) {
+        $about = "$($checks.Count) of $($ruleList.Count) rules read one registry value named in the STIG check " +
+            'text and report passed or failed from it; they are drafts, so review a rule ' +
+            'before relying on its result. Every other rule is a manual-review attestation: ' +
+            'it reports failed, with the STIG check and fix text attached, until an engineer ' +
+            'verifies the setting and replaces or disables the rule. Nothing in this policy ' +
+            'changes server configuration.'
+    } else {
+        $about = 'Every rule is a manual-review attestation: it reports failed, with the STIG ' +
+            'check and fix text attached, until an engineer verifies the setting and replaces ' +
+            'or disables the rule. Nothing in this policy changes server configuration.'
+    }
+    $desc = 'DISA STIG imported by the DISA STIG Conversion Tool from ' + $Benchmark.Source + '. ' + $about
     $lines = New-Object System.Collections.ArrayList
     [void]$lines.Add('!policy')
     [void]$lines.Add('name: ' + (Y $name))
@@ -2015,7 +2105,8 @@ function ConvertTo-ScmPolicyYaml($Benchmark, [string]$Suffix = '_v1', [string]$O
     [void]$lines.Add('version: 2')
     [void]$lines.Add('builtIn: false')
     [void]$lines.Add('rules:')
-    foreach ($r in $Benchmark.Rules) {
+    for ($ri = 0; $ri -lt $ruleList.Count; $ri++) {
+        $r = $ruleList[$ri]
         $check = $r.CheckContent
         if (-not $check -and $r.OvalRef) {
             $check = "Machine check (SCAP edition): OVAL definition $($r.OvalRef). " +
@@ -2029,7 +2120,7 @@ function ConvertTo-ScmPolicyYaml($Benchmark, [string]$Suffix = '_v1', [string]$O
         # Failed (same as the Python edition).
         $displayId = $r.VulnId; if ((Test-RuleField $r 'DisplayId') -and $r.DisplayId) { $displayId = $r.DisplayId }
         [void]$lines.Add('- displayId: ' + (Y $displayId))
-        [void]$lines.Add('  uniqueId: ' + (Get-ScmRuleUniqueId $r $Suffix))
+        [void]$lines.Add('  uniqueId: ' + (Get-ScmRuleUniqueId $r $Suffix $scap))
         $title = Limit-Text $r.Title 250
         [void]$lines.Add('  name: ' + (Y $title))
         [void]$lines.Add("  severity: $sev")
@@ -2041,12 +2132,22 @@ function ConvertTo-ScmPolicyYaml($Benchmark, [string]$Suffix = '_v1', [string]$O
         # expand ($(...), $var) or escape (backtick or ") inside the script source.
         # A probe template receives the same validated id, inside a quoted scalar only.
         $probeId = Get-ScmProbeId $r.VulnId $r.RuleId
-        [void]$lines.Add('  condition: !matches')
-        [void]$lines.Add('    expression: ' + (Y ($probeId + ' reviewed: True')))
-        foreach ($probeLine in (Get-ScmProbeLines $probeId $r.StigId $ProbeTemplate)) { [void]$lines.Add($probeLine) }
+        if ($checks.ContainsKey($ri)) {
+            # Only validated text reaches the YAML: the key and value name passed a
+            # character allow-list and are JSON-quoted, the expected value is an integer.
+            $c = $checks[$ri]
+            foreach ($regLine in (Get-ScmRegistryLines $c)) { [void]$lines.Add($regLine) }
+            $tail = ''; if ($c.AllowMissing) { $tail = ' or missing' }
+            Write-ToolLog build debug "$($r.VulnId): registry check $($c.Key)$($c.Name) = $($c.Expected)$tail"
+        } else {
+            [void]$lines.Add('  condition: !matches')
+            [void]$lines.Add('    expression: ' + (Y ($probeId + ' reviewed: True')))
+            foreach ($probeLine in (Get-ScmProbeLines $probeId $r.StigId $ProbeTemplate)) { [void]$lines.Add($probeLine) }
+        }
     }
     $probeShown = 'default'; if ($ProbeTemplate) { $probeShown = 'template ' + $ProbeTemplate[0] }
-    Write-ToolLog build info ("SCM policy `"$name`" uniqueId ${uid}: $(@($Benchmark.Rules).Count) manual-review rule(s), " +
+    $drafted = ''; if ($RuleMode -eq 'heuristic') { $drafted = ", $($checks.Count) registry check(s) drafted from the check text" }
+    Write-ToolLog build info ("SCM policy `"$name`" uniqueId ${uid}: $($ruleList.Count - $checks.Count) manual-review rule(s)$drafted, " +
         "OS family $OsFamily, probe $probeShown")
     return ($lines -join "`n") + "`n"
 }
@@ -2059,12 +2160,13 @@ $script:ScmPolicySuffix = '.scm-policy.yaml'
 $script:LegacyScmPolicySuffix = '.scm-profile'
 $script:ScmInputPattern = '\.(yaml|yml|scm-profile)$'
 
-function Write-ScmPolicyFile($Benchmark, [string]$Folder, [string]$Suffix = '_v1', [string]$OsFamily = 'windows', $ProbeTemplate = $null) {
+function Write-ScmPolicyFile($Benchmark, [string]$Folder, [string]$Suffix = '_v1', [string]$OsFamily = 'windows', $ProbeTemplate = $null,
+                             [string]$RuleMode = 'manual') {
     # The version suffix is part of the file name, so a _v2 conversion does not
     # overwrite the _v1 file.
     $base = $Benchmark.BenchmarkId; if (-not $base) { $base = $Benchmark.Title }
     $out = Join-Path $Folder (Get-SafeFileName ($base + $Suffix) $script:ScmPolicySuffix)
-    return Write-GeneratedFile $out (ConvertTo-ScmPolicyYaml $Benchmark $Suffix $OsFamily $ProbeTemplate)
+    return Write-GeneratedFile $out (ConvertTo-ScmPolicyYaml $Benchmark $Suffix $OsFamily $ProbeTemplate $RuleMode)
 }
 
 function Test-ScmPolicyText([string]$Text) {
@@ -3788,12 +3890,14 @@ function Import-ScmPolicyYaml($Conn, [string]$Yaml, [scriptblock]$Log) {
 }
 
 function Import-ScmBenchmark($Conn, $Benchmark, [scriptblock]$Log, [string]$Suffix = '_v1',
-                             [string]$OsFamily = 'windows', $ProbeTemplate = $null) {
+                             [string]$OsFamily = 'windows', $ProbeTemplate = $null, [string]$RuleMode = 'manual') {
     # Callers run Test-ScmCollision for the whole batch first, so a collision refuses
     # before any policy is created; Import-ScmPolicyYaml still checks name/uniqueId.
-    $yaml = ConvertTo-ScmPolicyYaml $Benchmark $Suffix $OsFamily $ProbeTemplate
+    $yaml = ConvertTo-ScmPolicyYaml $Benchmark $Suffix $OsFamily $ProbeTemplate $RuleMode
     $result = Import-ScmPolicyYaml $Conn $yaml $Log
-    Send-Log $Log 'scm' 'info' "[SCM] imported policy ""$($result.Name)"" (PolicyID $($result.PolicyId)) - $($Benchmark.Rules.Count) manual-review rules"
+    $kind = 'manual-review rules'
+    if ($RuleMode -eq 'heuristic' -and $OsFamily -eq 'windows') { $kind = 'rules (registry checks drafted where the check text allows, the rest manual-review)' }
+    Send-Log $Log 'scm' 'info' "[SCM] imported policy ""$($result.Name)"" (PolicyID $($result.PolicyId)) - $($Benchmark.Rules.Count) $kind"
     return $result
 }
 
@@ -3871,15 +3975,23 @@ function Get-FileModule([string]$FilePath, [string]$TargetChoice = 'auto') {
 # is read from the package file name plus each benchmark's title and source member
 # name, with -, _ and white space treated alike ("IOS-XE", "IOS_XE", "IOS XE" and
 # "IOSXE" all match), and the specific platforms are tried before classic IOS.
-# '%IOS%' also matches a MachineType containing IOS-XE or IOS-XR; that overlap is
-# part of what the live check has to settle. Same table as Python CISCO_PLATFORMS.
+# Same table as Python CISCO_PLATFORMS.
+#
+# Classic IOS has no pattern ($null) since 2.2.1. Observed on a 2026.4.1 server
+# (2026-11-29): its two classic IOS nodes report the hardware model as MachineType
+# ("Cisco 1941K9", "Catalyst 37xx Stack"), not the operating system, so the earlier
+# '%IOS%' matched no node. A classic IOS STIG is therefore scoped to the vendor
+# alone, with a warning, and -MachineType narrows it to a hardware model. The other
+# four patterns stay Tentative: that server has no such device.
 $script:CiscoPlatforms = @(
     @('IOS-XE', '\bios ?xe\b', '%IOS-XE%'),
     @('IOS-XR', '\bios ?xr\b', '%IOS-XR%'),
     @('NX-OS', '\bnx ?os\b', '%NX-OS%'),
     @('ASA', '\basa\b', '%ASA%'),
-    @('IOS', '\bios\b', '%IOS%'))
+    @('IOS', '\bios\b', $null))
 $script:TentativeNote = 'Tentative: MachineType values to be verified against a live server'
+$script:VendorOnlyNote = ('MachineType holds the hardware model, not the operating system, on the ' +
+    'server this was checked against, so no MachineType pattern is added')
 $script:ScopeValueMax = 200
 $script:ScopeSampleSwql = ('SELECT TOP 25 Vendor, MachineType, COUNT(NodeID) AS N FROM Orion.Nodes ' +
     'WHERE Vendor = @vendor GROUP BY Vendor, MachineType ORDER BY MachineType')
@@ -3969,7 +4081,8 @@ function Resolve-NcmScope($Benchmarks, [string]$SourcePath, [string]$Where, [str
             $bid = $b.BenchmarkId; if (-not $bid) { $bid = $b.Title }
             $hit = Get-CiscoPlatform ($leaf + ' ' + $b.Title + ' ' + $b.Source)
             [void]$found.Add(@{ Id = $bid; Platform = $hit[0]; Pattern = $hit[1] })
-            if ($hit[0]) { Write-ToolLog scope info "Cisco platform for ${bid}: $($hit[0]) -> MachineType LIKE '$($hit[1])' ($($script:TentativeNote))" }
+            if ($hit[0] -and $hit[1]) { Write-ToolLog scope info "Cisco platform for ${bid}: $($hit[0]) -> MachineType LIKE '$($hit[1])' ($($script:TentativeNote))" }
+            elseif ($hit[0]) { Write-ToolLog scope info "Cisco platform for ${bid}: $($hit[0]) -> Vendor only ($($script:VendorOnlyNote))" }
             else { Write-ToolLog scope info "Cisco platform for ${bid}: not recognized" }
         }
         $names = @($found | ForEach-Object { if ($_.Platform) { $_.Platform } else { 'not recognized' } } | Sort-Object -Unique)
@@ -3989,11 +4102,20 @@ function Resolve-NcmScope($Benchmarks, [string]$SourcePath, [string]$Where, [str
             Write-ToolLog scope error $msg
             throw (New-ScopeError $msg)
         }
-        [void]$how.Add("platform $platform detected ($($script:TentativeNote))")
+        if ($pattern) {
+            [void]$how.Add("platform $platform detected ($($script:TentativeNote))")
+        } else {
+            [void]$how.Add("platform $platform detected, Vendor only")
+            Write-ToolLog scope warn ("warning: ${leaf}: a classic Cisco IOS STIG is scoped to every node whose " +
+                "Vendor is $(ConvertTo-SqlLiteral $vendorName), routers and switches alike " +
+                "($($script:VendorOnlyNote)). Pass -MachineType PATTERN with a hardware model your nodes " +
+                "report (for example 'Cisco 19%') or -NodeWhere `"(...)`" to narrow it.")
+        }
     }
     $w = Get-NodeWhere $vendorName $pattern
-    Write-ToolLog scope info ("NCM node scope $w (" + ($how -join ', ') + '); the console node picker shows ' +
-        'Vendor only, the MachineType condition is in the SQL part')
+    $pickerTail = ''
+    if ($pattern) { $pickerTail = '; the console node picker shows Vendor only, the MachineType condition is in the SQL part' }
+    Write-ToolLog scope info ("NCM node scope $w (" + ($how -join ', ') + ')' + $pickerTail)
     return @{ Where = $w; Vendor = $vendorName; MachineType = $pattern; Platform = $platform
               Explicit = $false; How = ($how -join ', ') }
 }
@@ -4037,7 +4159,7 @@ function Invoke-ScopePreflight($Conn, $Scope, [bool]$AllowEmpty, [scriptblock]$L
             $sample = @(Invoke-SwisQuery $Conn $script:ScopeSampleSwql @{ vendor = $Scope.Vendor })
             $seen = (@($sample | ForEach-Object { "$(Get-RowValue $_ 'MachineType') ($(Get-RowValue $_ 'N'))" }) -join '; ')
             if (-not $seen) { $seen = 'none' }
-            $tail = ''; if ($Scope.Platform) { $tail = " - $($script:TentativeNote)" }
+            $tail = ''; if ($Scope.Platform -and $Scope.MachineType) { $tail = " - $($script:TentativeNote)" }
             Write-ToolLog scope info "MachineType values reported by Vendor '$($Scope.Vendor)' nodes (up to 25): $seen$tail"
         } catch { Write-ToolLog scope warn "could not sample MachineType values: $($_.Exception.Message)" }
     }
@@ -4046,7 +4168,7 @@ function Invoke-ScopePreflight($Conn, $Scope, [bool]$AllowEmpty, [scriptblock]$L
         return $count
     }
     $msg = "the node scope $($Scope.Where) matches no node on this server"
-    if ($Scope.Platform) { $msg += " ($($script:TentativeNote); the MachineType values Vendor '$($Scope.Vendor)' nodes report are in the run log)" }
+    if ($Scope.Platform -and $Scope.MachineType) { $msg += " ($($script:TentativeNote); the MachineType values Vendor '$($Scope.Vendor)' nodes report are in the run log)" }
     $msg += '. A report scoped to no node evaluates nothing, which reads like compliance.'
     if ($AllowEmpty) {
         Send-Log $Log 'scope' 'warn' "[NCM] warning: $msg Importing anyway (-AllowEmptyScope)."
@@ -4159,7 +4281,7 @@ function Test-ScmCollision($Conn, $Benchmarks, [string]$Suffix, [scriptblock]$Lo
             [void]$hits.Add("policy `"$(Get-RowValue $row 'Name')`" (PolicyID $(Get-RowValue $row 'PolicyID'), UniqueId $(Get-RowValue $row 'UniqueId'))")
         }
     }
-    $ruleIds = @($Benchmarks | ForEach-Object { $bench = $_; @($bench.Rules) | ForEach-Object { Get-ScmRuleUniqueId $_ $Suffix } })
+    $ruleIds = @($Benchmarks | ForEach-Object { $bench = $_; $benchScap = Test-ScmScap $bench; @($bench.Rules) | ForEach-Object { Get-ScmRuleUniqueId $_ $Suffix $benchScap } })
     if ($ruleIds.Count -gt 0) {
         $sample = @(Invoke-SwisQuery $Conn 'SELECT TOP 1 UniqueId FROM Orion.PolicyEngine.Rule' $null)
         $known = $null
@@ -4511,7 +4633,7 @@ function Invoke-CliRun {
                 $family = Get-ScmOsFamily $benchmarks $p
                 Write-ScmProbePlan $family $template $ScmProbeTemplate $log
                 foreach ($b in $benchmarks) {
-                    $out = Write-ScmPolicyFile $b $folder $runSuffix $family $template
+                    $out = Write-ScmPolicyFile $b $folder $runSuffix $family $template $Mode
                     Write-Host "[SCM] wrote $out - $($b.Rules.Count) rules"
                 }
             } else {
@@ -4563,7 +4685,7 @@ function Invoke-CliRun {
                 Test-ScmCollision $conn $benchmarks $runSuffix $log
                 $entries = New-Object System.Collections.ArrayList
                 foreach ($b in $benchmarks) {
-                    $r = Import-ScmBenchmark $conn $b $log $runSuffix $family $template
+                    $r = Import-ScmBenchmark $conn $b $log $runSuffix $family $template $Mode
                     [void]$entries.Add(@{ Name = $r.Name; PolicyId = $r.PolicyId; Rules = @($b.Rules).Count })
                     Write-Host "SUCCESS [SCM] `"$($r.Name)`" (PolicyID $($r.PolicyId)) - $(@($b.Rules).Count) rules defined" -ForegroundColor Green
                 }

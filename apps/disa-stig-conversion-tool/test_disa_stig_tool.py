@@ -86,6 +86,55 @@ def make_rule(n, severity="medium", check="", oval="", title=None, fix="Configur
     }
 
 
+def reg_check(value="0x00000001 (1)", hive="HKEY_LOCAL_MACHINE", path="\\SOFTWARE\\Policies\\Test\\",
+              name="TestValue", kind="REG_DWORD", extra=""):
+    """A STIG check text in DISA's registry layout (CRLF and trailing spaces included)."""
+    return ("If the following registry value does not exist or is not configured as specified, "
+            f"this is a finding:\r\n\r\nRegistry Hive: {hive} \r\nRegistry Path: {path}\r\n\r\n"
+            f"Value Name: {name}\r\n\r\nValue Type: {kind}\r\nValue: {value}\r\n{extra}")
+
+
+# (check text, expected scm_registry_check result or None). Used by the unit test and,
+# as REG_CASES, by the edition parity test.
+REG_EXPECTED = [
+    (reg_check(), {"key": "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Test\\", "name": "TestValue",
+                   "expected": 1, "allow_missing": False}),
+    (reg_check("0"), {"key": "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Test\\", "name": "TestValue",
+                      "expected": 0, "allow_missing": False}),
+    (reg_check("0x0000000f (15)", path="SYSTEM\\CurrentControlSet\\Services\\X {1}\\Parameters"),
+     {"key": "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\X {1}\\Parameters\\",
+      "name": "TestValue", "expected": 15, "allow_missing": False}),
+    (reg_check("0x00000003 (3) (or if the Value Name does not exist)"),
+     {"key": "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Test\\", "name": "TestValue",
+      "expected": 3, "allow_missing": True}),
+    (reg_check("0 (or if the Value Name does not exist)").replace("Value Type:", "Type:"),
+     {"key": "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Test\\", "name": "TestValue",
+      "expected": 0, "allow_missing": True}),
+    (reg_check("0x00000002 (3)"), None),                       # hex and decimal disagree
+    (reg_check("0x00000001 (1) (or greater)"), None),          # a range
+    (reg_check("1 (Secure Boot only) or 3 (Secure Boot and DMA Protection)"), None),
+    (reg_check("99999999999"), None),                          # not a DWORD
+    (reg_check(hive="HKEY_CURRENT_USER"), None),               # not the machine hive
+    (reg_check(kind="REG_SZ"), None),
+    (reg_check(extra="\r\nValue Name: Second\r\nValue: 1\r\n"), None),   # two values
+    (reg_check(path="\\SOFTWARE\\Bad\"Quote\\"), None),
+    (reg_check(path="\\SOFTWARE\\\\Double\\"), None),
+    (reg_check(name="Bad$(x)"), None),
+    (reg_check(path="\\"), None),
+    # An applicability condition: one registry read cannot tell which group the node is in.
+    ("This applies to domain controllers. It is NA for other systems.\r\n\r\n" + reg_check(), None),
+    ("This is not applicable for Domain Controllers.\r\n\r\n" + reg_check(), None),
+    (reg_check(extra="\r\nUAC requirements are Not Applicable for Server Core installations."), None),
+    # "NA" inside a longer word is not an applicability clause.
+    ("Verify the NAS and DNA settings.\r\n\r\n" + reg_check(),
+     {"key": "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Test\\", "name": "TestValue",
+      "expected": 1, "allow_missing": False}),
+    ("Verify the setting in the Local Security Policy. If it is not set, this is a finding.", None),
+    ("", None),
+]
+REG_CASES = [text for text, _expected in REG_EXPECTED]
+
+
 def make_benchmark(bid, rules, title=None, source="test-xccdf.xml"):
     return {
         "source": source, "benchmark_id": bid, "title": title or f"Benchmark {bid}",
@@ -644,6 +693,17 @@ class SeedTests(unittest.TestCase):
         self.assertIn(f"  uniqueId: {u('stig2ncm-scm-rule:SV-1r1_rule_v1')}\n", yaml_text)
         self.assertIn(f"uniqueId: {u('stig2ncm-scm:Some Title_v3')}\n",
                       tool.xccdf_to_scm_yaml(no_id, "_v3"))
+        # The SCAP Benchmark edition of the same benchmark id and rule ids takes its own
+        # SCM seeds, so it does not clash with the manual STIG under the same suffix.
+        scap = dict(with_id, edition="scap")
+        scap_yaml = tool.xccdf_to_scm_yaml(scap)
+        self.assertIn(f"uniqueId: {u('stig2ncm-scm-scap:Test_NDM_v1')}\n", scap_yaml)
+        self.assertIn(f"  uniqueId: {u('stig2ncm-scm-scap-rule:SV-1r1_rule_v1')}\n", scap_yaml)
+        self.assertNotIn(u("stig2ncm-scm:Test_NDM_v1"), scap_yaml)
+        self.assertNotIn(u("stig2ncm-scm-rule:SV-1r1_rule_v1"), scap_yaml)
+        oval_only = make_benchmark("Test_NDM", [dict(make_rule(1), oval_ref="oval:x:def:1",
+                                                     check_content="")])
+        self.assertEqual(tool.scm_policy_uid(oval_only), u("stig2ncm-scm-scap:Test_NDM_v1"))
         # The pre-2.0.0 unsuffixed seeds are not used any more.
         self.assertNotEqual(report["AssignedPolicies"][0]["PolicyId"], u("stig2ncm-policy:Test_NDM"))
 
@@ -1688,7 +1748,7 @@ class LoggingTests(TempDirTest):
         self.assertIn("run end: exit code 1;", lines[-1])
 
     def test_version_constant(self):
-        self.assertEqual(tool.TOOL_VERSION, "2.2.0")
+        self.assertEqual(tool.TOOL_VERSION, "2.3.0")
         with open(PS_TOOL, encoding="ascii") as fh:
             self.assertIn(f"$script:ToolVersion = '{tool.TOOL_VERSION}'", fh.read())
 
@@ -2181,7 +2241,49 @@ class ScopeTests(TempDirTest):
         for title, platform in expected.items():
             self.assertEqual(tool.detect_cisco_platform(title)[0], platform, title)
         self.assertEqual([p[2] for p in tool.CISCO_PLATFORMS],
-                         ["%IOS-XE%", "%IOS-XR%", "%NX-OS%", "%ASA%", "%IOS%"])
+                         ["%IOS-XE%", "%IOS-XR%", "%NX-OS%", "%ASA%", None])
+
+    def test_scm_registry_checks_are_drafted_only_in_heuristic_mode(self):
+        for text, expected in REG_EXPECTED:
+            self.assertEqual(tool.scm_registry_check(text), expected, text)
+        bench = make_benchmark("Reg_STIG", [make_rule(40 + n, check=t)
+                                            for n, t in enumerate(REG_CASES)])
+        manual = tool.xccdf_to_scm_yaml(bench)
+        self.assertNotIn("!scm.registry", manual)
+        self.assertEqual(manual.count("reviewed: False"), len(REG_CASES))
+        self.assertEqual(manual, tool.xccdf_to_scm_yaml(bench, mode="blocks"))
+        self.assertNotIn("!scm.registry", tool.xccdf_to_scm_yaml(bench, "_v1", "linux", None, "heuristic"))
+        text = tool.xccdf_to_scm_yaml(bench, mode="heuristic")
+        drafted = sum(1 for _t, e in REG_EXPECTED if e)
+        self.assertEqual(text.count("reviewed: False"), len(REG_CASES) - drafted)
+        self.assertIn(f"{drafted} of {len(REG_CASES)} rules read one registry value", text)
+        self.assertIn("  condition: !equals\n    expected: 1\n    source: !scm.registry\n"
+                      '      key: "HKEY_LOCAL_MACHINE\\\\SOFTWARE\\\\Policies\\\\Test\\\\"\n'
+                      '      name: "TestValue"\n', text)
+        self.assertIn("  condition: !any\n    of:\n    - !equals\n      expected: 3\n"
+                      "      source: !scm.registry\n"
+                      '        key: "HKEY_LOCAL_MACHINE\\\\SOFTWARE\\\\Policies\\\\Test\\\\"\n'
+                      '        name: "TestValue"\n    - !notExists\n      source: !scm.registry\n', text)
+        # The rule list is unchanged: same ids, names and count in both modes.
+        self.assertEqual([l for l in manual.splitlines() if l.startswith(("- displayId", "  uniqueId"))],
+                         [l for l in text.splitlines() if l.startswith(("- displayId", "  uniqueId"))])
+
+    def test_classic_ios_is_vendor_only_with_a_warning(self):
+        # 2.2.1: a live 2026.4.1 server reports the hardware model as MachineType
+        # ("Cisco 1941K9"), so classic IOS carries no pattern and warns instead.
+        b = make_benchmark("Cisco_IOS_Router_NDM_STIG", [], title="Cisco IOS Router NDM")
+        before = tool._LOG_STATE["stats"]["warnings"]
+        kind, scope, note = tool.resolve_route("auto", [b], "U_Cisco_IOS_Router_Y26M10_STIG.zip")
+        self.assertEqual(scope["where"], "(Vendor = 'Cisco')")
+        self.assertEqual(scope["platform"], "IOS")
+        self.assertIsNone(scope["machine_type"])
+        self.assertIn("hardware model", note)
+        self.assertNotIn("Tentative", note)
+        self.assertEqual(tool._LOG_STATE["stats"]["warnings"], before + 1)
+        self.assertEqual(tool.scope_swql(scope)[1], {"vendor": "Cisco"})
+        narrowed = tool.resolve_route("auto", [b], "U_Cisco_IOS_Router_Y26M10_STIG.zip",
+                                      machine_type="Cisco 19%")[1]
+        self.assertEqual(narrowed["where"], "(Vendor = 'Cisco' AND MachineType LIKE 'Cisco 19%')")
 
     def test_scope_decisions(self):
         b = make_benchmark("Cisco_IOS_XE_Router_NDM_STIG", [], title="Cisco IOS XE Router NDM")
@@ -2994,6 +3096,12 @@ class PowerShellEditionTests(TempDirTest):
                 + [make_rule(30, title="A" * 230 + ASTRAL * 20)], title="B" * 240 + ASTRAL * 20)],
                  baseName="", where=where, mode="heuristic", folder="DISA STIG", enabled=True,
                  configType="Any"),
+            # 2.3.0: SCM registry checks drafted from the check text, and every text that
+            # must stay an attestation, identical in both editions.
+            dict(benchmarks=[make_benchmark("Reg_STIG", [
+                make_rule(40 + n, check=t) for n, t in enumerate(REG_CASES)])],
+                 baseName="", where=where, mode="heuristic", folder="DISA STIG", enabled=True,
+                 configType="Any"),
         ]
         name_cases = [{"stem": stem, "suffix": suffix} for stem, suffix in (
             ("../../x", ".ncm-report.xml"), ("T" * 300, ".scm-policy.yaml"), ("CON", ".x"),
@@ -3038,7 +3146,7 @@ class PowerShellEditionTests(TempDirTest):
         def scm(c, benches):
             template = tool.parse_probe_template(c["template"]) if c.get("template") else None
             return [tool.xccdf_to_scm_yaml(b, c.get("suffix", "_v1"), c.get("family", "windows"),
-                                           template) for b in benches]
+                                           template, c.get("mode", "manual")) for b in benches]
 
         for i, c in enumerate(files):
             with self.subTest(file_case=i):
