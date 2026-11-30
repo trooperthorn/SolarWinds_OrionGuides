@@ -173,7 +173,9 @@ Also observed in that check, none of it changing the tool:
   `ImportPolicy` accepts such a file, since those policies were not imported by this tool.
 - The SWIS endpoint on 17774 answered an unauthenticated request with
   `WWW-Authenticate: Basic realm="SWIS", Bearer realm="SWIS"`, and a Bearer token was
-  accepted for queries. The tool itself still signs in with a user name and password.
+  accepted for queries and for the Invoke calls of this check, which is the header
+  `--api-token` / `-ApiToken` sends. The check itself used direct SWIS calls, not the
+  tool's own sign-in, so the tool's token path was not exercised by it.
 
 ## What changed in 2.2.0
 
