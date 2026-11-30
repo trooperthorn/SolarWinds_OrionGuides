@@ -115,15 +115,28 @@ attestation rule fails whatever the machine holds, so it is a checklist, not a s
   no row in `Orion.PolicyEngine.AssignedRuleError`. That trial ran before the "not
   applicable" exclusion was added; with it, the same 257 check texts draft 81 registry
   checks (6 accept a missing value), a subset of the 92 that were evaluated.
-- **Converted from the DISA packages (2026-11-30, not imported).** The Windows Server 2022
+- **Converted from the DISA packages (2026-11-30).** The Windows Server 2022
   STIG V2 R10 XCCDF file drafts 69 registry checks out of 278 rules, and the Windows
   Server 2025 STIG V1 R3 file drafts 65 out of 291; 5 in each accept a missing value. A
   second, looser reading of the hive, path, value name and number in each check text
   agreed with every draft. Before the exclusion the counts were 86 and 79: the 17 and 14
   rules now left as attestations apply only to domain controllers, only to member
   servers, only to Desktop Experience installations, or carry another stated exception.
-  **Unverified:** importing and evaluating either of those two policies on a server, and
-  any other Windows STIG.
+- **The Windows Server 2022 conversion, verified live on 2026.4.1 (2026-11-30).**
+  Converted with `--suffix _v2`, the policy was accepted by `ImportPolicy` and stored as
+  278 rules, 69 of them `!scm.registry`. Assigned to three Windows Server 2022 agent nodes
+  and evaluated, it reported 22, 20 and 22 registry rules Passed and 47, 49 and 47 Failed,
+  all 209 attestations Failed on each node, and no row in
+  `Orion.PolicyEngine.AssignedRuleError`. Each of the 207 registry verdicts was compared
+  with the value the agent collected for that rule
+  (`Orion.SCM.Results.ElementMetadata` joined to `Orion.SCM.Results.ElementContents`) and
+  all 207 agree: a collected number equal to the expected one passed, any other number
+  failed, and a missing key or value failed unless the STIG accepts a missing value, in
+  which case it passed (5 rules on each node). Most failures, 42 or 43 per node, were a
+  key or value that does not exist. **Unverified:** the collected values against a direct
+  registry read on those servers (the Windows 11 trial above had one; here the account
+  running the check had no remote registry access), the Windows Server 2025 conversion on
+  a server, and any other Windows STIG.
 
 Also settled live since 2.2.1: a policy from the current build (the Windows Server 2022
 SCAP benchmark, single-quoted probe) evaluated to Failed for all 216 rules on a Windows
