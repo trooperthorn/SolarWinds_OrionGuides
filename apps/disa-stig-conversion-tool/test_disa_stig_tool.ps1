@@ -331,6 +331,9 @@ try {
     Assert-True ($null -eq (Get-ScmRegistryCheck ($regText.Replace('HKEY_LOCAL_MACHINE', 'HKEY_CURRENT_USER')))) 'HKEY_CURRENT_USER stays an attestation'
     Assert-True ($null -eq (Get-ScmRegistryCheck ($regText.Replace('TestValue', 'Bad$(x)')))) 'a value name outside the allow-list stays an attestation'
     Assert-True ($null -eq (Get-ScmRegistryCheck ($regText + "Value Name: Second`r`nValue: 1`r`n"))) 'two values stay an attestation'
+    Assert-True ($null -eq (Get-ScmRegistryCheck ("It is NA for other systems.`r`n" + $regText))) 'an NA clause stays an attestation'
+    Assert-True ($null -eq (Get-ScmRegistryCheck ("This is not applicable for Domain Controllers.`r`n" + $regText))) 'a not applicable clause stays an attestation'
+    Assert-True ($null -ne (Get-ScmRegistryCheck ("Verify the NAS and DNA settings.`r`n" + $regText))) 'NA inside a longer word is not an applicability clause'
     $regBench = @{ BenchmarkId = 'Reg_STIG'; Title = 'Reg STIG'; Source = 'reg-xccdf.xml'; Version = '1'; Release = 'R'; StatusDate = ''; Edition = 'manual'
                    Rules = @(@{ VulnId = 'V-41'; RuleId = 'SV-41r1_rule'; StigId = 'T-41'; Severity = 'medium'; Title = 'Reg rule'; Discussion = 'd'; CheckContent = $regText; OvalRef = ''; FixText = 'f'; Ccis = @() },
                              @{ VulnId = 'V-42'; RuleId = 'SV-42r1_rule'; StigId = 'T-42'; Severity = 'medium'; Title = 'Manual rule'; Discussion = 'd'; CheckContent = 'Verify it by hand.'; OvalRef = ''; FixText = 'f'; Ccis = @() }) }

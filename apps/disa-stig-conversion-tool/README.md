@@ -90,13 +90,17 @@ attestation rule fails whatever the machine holds, so it is a checklist, not a s
 - **Everything else stays a manual-review attestation**: several values or paths, a range
   ("or greater", "or less"), text, a type other than `REG_DWORD`, a hexadecimal and decimal
   form that disagree, `HKEY_CURRENT_USER` (the agent does not read the reviewed user's
-  hive), a path or value name outside a character allow-list, and every check with no
-  registry block. The default mode (`manual`) and `blocks` generate exactly what 2.2.1 did,
+  hive), a path or value name outside a character allow-list, a check text that says
+  where the requirement is not applicable (the word `NA` or "not applicable", as in "It is
+  NA for other systems"), and every check with no registry block. One registry read cannot
+  tell a domain controller from a member server or Server Core from Desktop Experience, so
+  such a rule would report Failed on a node the STIG excludes. The default mode (`manual`) and `blocks` generate exactly what 2.2.1 did,
   and so does a Linux policy in any mode.
 - **The rules are drafts.** The policy description says how many rules read the registry,
   the run log counts them, and `debug` lists each key, value name and expected number.
-  Check text conditions the parser does not read ("this is NA for ...", applicability to a
-  role) are not modelled, so review a rule before relying on its result. Rule ids, names
+  A rule whose text states a "not applicable" condition is left as an attestation, but an
+  exception worded another way (a documented approval, a prerequisite feature) is not
+  recognized, so review a rule before relying on its result. Rule ids, names
   and counts are the same in every mode, so a `heuristic` import needs its own `--suffix`
   beside an existing `manual` one.
 - **Command line only.** Both GUIs still generate attestation-only SCM policies.
@@ -108,10 +112,18 @@ attestation rule fails whatever the machine holds, so it is a checklist, not a s
   once). Before the import, reading the 92 values on a Windows 11 workstation predicted 26
   passes and 66 failures; after `AssignToEntity` and `PollNowAndEvaluate`, SCM reported
   exactly those 26 Passed and 66 Failed, rule for rule, the 165 attestations Failed, and
-  no row in `Orion.PolicyEngine.AssignedRuleError`. **Unverified:** a policy converted
-  from the DISA XCCDF file itself (the trial was rebuilt from the stored check text, so
-  its rule ids are placeholders), any other Windows STIG, and whether a pass is right for
-  a rule whose check text carries an applicability condition.
+  no row in `Orion.PolicyEngine.AssignedRuleError`. That trial ran before the "not
+  applicable" exclusion was added; with it, the same 257 check texts draft 81 registry
+  checks (6 accept a missing value), a subset of the 92 that were evaluated.
+- **Converted from the DISA packages (2026-11-30, not imported).** The Windows Server 2022
+  STIG V2 R10 XCCDF file drafts 69 registry checks out of 278 rules, and the Windows
+  Server 2025 STIG V1 R3 file drafts 65 out of 291; 5 in each accept a missing value. A
+  second, looser reading of the hive, path, value name and number in each check text
+  agreed with every draft. Before the exclusion the counts were 86 and 79: the 17 and 14
+  rules now left as attestations apply only to domain controllers, only to member
+  servers, only to Desktop Experience installations, or carry another stated exception.
+  **Unverified:** importing and evaluating either of those two policies on a server, and
+  any other Windows STIG.
 
 Also settled live since 2.2.1: a policy from the current build (the Windows Server 2022
 SCAP benchmark, single-quoted probe) evaluated to Failed for all 216 rules on a Windows

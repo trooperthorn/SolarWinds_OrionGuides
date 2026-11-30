@@ -497,11 +497,15 @@ function Get-ScmProbeLines([string]$ProbeId, [string]$StigId, $Template) {
 $script:RegValuePattern = '^(?:0x([0-9a-fA-F]{1,8}) ?\(([0-9]{1,10})\)|([0-9]{1,10}))( ?\(or if the Value Name does not exist\))?$'
 $script:RegPathPattern = '^[A-Za-z0-9 _.\-\\{}()]+$'
 $script:RegNamePattern = '^[A-Za-z0-9 _.\-{}()]+$'
+$script:RegNaPattern = '\bNA\b|[Nn]ot [Aa]pplicable'
 $script:RegFields = @(@('hive', 'Registry Hive:'), @('path', 'Registry Path:'), @('name', 'Value Name:'),
                       @('type', 'Type:'), @('type', 'Value Type:'), @('value', 'Value:'))
 
 function Get-ScmRegistryCheck([string]$CheckText) {
-    # @{ Key; Name; Expected; AllowMissing } or $null.
+    # @{ Key; Name; Expected; AllowMissing } or $null. A text that says where the
+    # requirement is not applicable returns $null: one registry read cannot tell whether
+    # the node is in the applicable group, so it would report a failure there.
+    if ([string]$CheckText -cmatch $script:RegNaPattern) { return $null }
     $found = @{ hive = New-Object System.Collections.ArrayList; path = New-Object System.Collections.ArrayList
                 name = New-Object System.Collections.ArrayList; type = New-Object System.Collections.ArrayList
                 value = New-Object System.Collections.ArrayList }

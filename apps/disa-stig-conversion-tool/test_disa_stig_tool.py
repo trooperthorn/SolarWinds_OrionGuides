@@ -121,6 +121,14 @@ REG_EXPECTED = [
     (reg_check(path="\\SOFTWARE\\\\Double\\"), None),
     (reg_check(name="Bad$(x)"), None),
     (reg_check(path="\\"), None),
+    # An applicability condition: one registry read cannot tell which group the node is in.
+    ("This applies to domain controllers. It is NA for other systems.\r\n\r\n" + reg_check(), None),
+    ("This is not applicable for Domain Controllers.\r\n\r\n" + reg_check(), None),
+    (reg_check(extra="\r\nUAC requirements are Not Applicable for Server Core installations."), None),
+    # "NA" inside a longer word is not an applicability clause.
+    ("Verify the NAS and DNA settings.\r\n\r\n" + reg_check(),
+     {"key": "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Test\\", "name": "TestValue",
+      "expected": 1, "allow_missing": False}),
     ("Verify the setting in the Local Security Policy. If it is not set, this is a finding.", None),
     ("", None),
 ]

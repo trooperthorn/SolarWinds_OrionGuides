@@ -918,13 +918,15 @@ def scm_probe_lines(probe_id, stig_id, template=None):
 #       name: SMB1
 #
 # and, where the STIG also accepts a missing value, an !any of that and !notExists over
-# the same source. Anything else (several values, a range, text, another hive or type)
+# the same source. Anything else (several values, a range, text, another hive or type,
+# a check text with a "not applicable" condition)
 # keeps the manual-review attestation. HKEY_CURRENT_USER is left out because the agent
 # does not read the reviewed user's hive.
 _REG_VALUE_RE = re.compile(r"^(?:0x([0-9a-fA-F]{1,8}) ?\(([0-9]{1,10})\)|([0-9]{1,10}))"
                            r"( ?\(or if the Value Name does not exist\))?$")
 _REG_PATH_RE = re.compile(r"^[A-Za-z0-9 _.\-\\{}()]+$")
 _REG_NAME_RE = re.compile(r"^[A-Za-z0-9 _.\-{}()]+$")
+_REG_NA_RE = re.compile(r"\bNA\b|[Nn]ot [Aa]pplicable")
 _REG_FIELDS = (("hive", "Registry Hive:"), ("path", "Registry Path:"), ("name", "Value Name:"),
                ("type", "Type:"), ("type", "Value Type:"), ("value", "Value:"))
 
@@ -936,7 +938,13 @@ def scm_registry_check(check_text):
     Registry Hive (HKEY_LOCAL_MACHINE), Registry Path, Value Name, Type (REG_DWORD) and
     Value line, and the value is one number (``0x00000001 (1)`` or ``1``, optionally
     followed by "(or if the Value Name does not exist)").
+
+    A text that says where the requirement is not applicable ("this is NA", "not
+    applicable for Domain Controllers") returns None: one registry read cannot tell
+    whether the node is in the applicable group, so it would report a failure there.
     """
+    if _REG_NA_RE.search(check_text or ""):
+        return None
     found = {"hive": [], "path": [], "name": [], "type": [], "value": []}
     for raw in (check_text or "").split("\n"):
         line = raw.strip()
