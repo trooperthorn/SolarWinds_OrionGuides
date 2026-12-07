@@ -1315,10 +1315,13 @@ try {
     $helpDescription = (@($toolHelp.description | ForEach-Object { [string]$_.Text }) -join ' ') -replace '\s+', ' '
     Assert-True ($helpCode.Contains('-Evaluate -PolicyId 12 -NodeId 41 -Server orion.example.com -ApiToken') -and $helpCode.Contains('-Evaluate -PolicyName')) 'the help examples show -Evaluate'
     Assert-True ($helpDescription.Contains('-Evaluate (SCM) assigns an imported policy (-PolicyId or -PolicyName) to nodes')) 'the help describes -Evaluate'
-    $helpRemarks = (@($toolHelp.examples.example | ForEach-Object { @($_.remarks) | ForEach-Object { [string]$_.Text } }) -join ' ') -replace '\s+', ' '
-    Assert-True ($helpDescription.Contains('(-NodeId; default: the nodes the policy is already assigned to, up to 100)') -and
-                 $helpRemarks.Contains('the nodes the policy (its exact name) is already assigned to, up to 100,') -and
-                 -not ($helpDescription + $helpRemarks).Contains('every node')) 'the help gives the -NodeId default with its limit of 100'
+    # Windows PowerShell and pwsh 7 split an example between code and remarks differently,
+    # so the example text is read from both.
+    $helpExamples = (@($toolHelp.examples.example | ForEach-Object {
+        [string]$_.code; @($_.remarks) | ForEach-Object { [string]$_.Text } }) -join ' ') -replace '\s+', ' '
+    Assert-True ($helpDescription.Contains('(-NodeId; default: the nodes the policy is already assigned to, up to 100)')) 'the help description gives the -NodeId default with its limit of 100'
+    Assert-True ($helpExamples.Contains('the nodes the policy (its exact name) is already assigned to, up to 100,')) 'the -NoPoll help example gives the limit of 100'
+    Assert-True (-not ($helpDescription + ' ' + $helpExamples).Contains('every node')) 'the help no longer says every node'
     $Path = @(Join-Path $scratch 'missing-xccdf.xml')
     try { Invoke-CliRun; $usage = '(no exception)' } catch { $usage = $_.Exception.Message }
     $Path = $null
