@@ -20,7 +20,7 @@ it is refused, offline `convert` included, until `--vendor` or `--node-where` sa
 nodes it applies to. Earlier builds scoped it to every Cisco node.
 
 The tool ships in **two self-contained single-file editions**, both at version
-**2.3.0** (`TOOL_VERSION` in the Python file, `$script:ToolVersion` in the PowerShell
+**2.4.0** (`TOOL_VERSION` in the Python file, `$script:ToolVersion` in the PowerShell
 file; every run log records it). The Python edition is the reference. For the same input
 and [version suffix](#version-suffix-and-the-upgrade-workflow) both derive the same NCM
 `RuleId`s and `PolicyId`s, the same SCM policy and rule `uniqueId`s, the same report and
@@ -62,6 +62,83 @@ Both GUIs open with a disclaimer — *"This is not built by SolarWinds Inc. or D
 All Code is visible for Code Audit and documentation is available for SWIS calls."* —
 and require acknowledging that imported reports must be checked and that resolution
 falls on Agency application of the DISA STIG standards before the tool opens.
+
+## What changed in 2.4.0
+
+2.4.0 (2026-12-06) closes the gap between importing an SCM policy and knowing what it
+found, and fixes the places where the tool knew something the operator did not see. Every
+live check of 2.3.0 needed hand-written scripts to assign a policy, evaluate it and count
+the results; `evaluate` does that now. Both editions.
+
+- **`evaluate` (PowerShell `-Evaluate`) assigns an imported SCM policy, evaluates it now
+  and reports per node.** Give the policy by `--policy-id` or exact `--policy-name`, and
+  the nodes by `--node-id` (repeatable; by default the nodes the policy is already
+  assigned to, up to 100). The command assigns the policy where it is not yet assigned, starts
+  `PollNowAndEvaluate` on each node, waits for the evaluation (up to `--wait` seconds,
+  600 by default) and prints passed, failed and unknown counts per node, split into
+  registry checks, manual-review attestations and other rules, with rule evaluation
+  errors and SCM polling errors. `--no-poll` only reads the current results, `--dry-run`
+  only prints the plan, and `--csv FILE` writes one row per node and rule. Details under
+  [Evaluating an SCM policy](#evaluating-an-scm-policy).
+- **The "import with" hint after `convert` repeats the options the conversion used**
+  (`--mode`, `--suffix`, the scope options and the rest), so following it imports the
+  file you just reviewed. Before, it dropped them, and a `--mode heuristic` conversion
+  was followed by an attestation-only import. The PowerShell edition prints the same hint
+  after `-Convert`, with its own parameters; before, it printed one only for a policy zip.
+- **Both GUIs pass the rule mode to SCM.** In the Python GUI the control is now **Rule
+  mode** (it was labelled "NCM rule patterns"), and *heuristic* drafts registry checks for
+  a Windows SCM policy as the command line has since 2.3.0; before, the GUI ignored it for
+  SCM without saying so. The PowerShell GUI had no mode control and always generated
+  manual rules. It now has the same **Rule mode** control, which applies to its NCM
+  reports too (*heuristic* draft patterns, *blocks* Advanced Config Search).
+- **Registry check counts are shown**: `278 rules (69 registry checks, 209 manual-review
+  attestations)` on the console and in the GUI, from the same decision the generator
+  makes, so the count cannot disagree with the file.
+- **`convert -o <existing folder>` writes into that folder.** Before, it failed on
+  Windows with `[Errno 13] Permission denied`, which read like a permissions problem
+  (Python edition; the PowerShell edition has no output option). A folder that does not
+  exist yet (`-o out/`) is refused with `the folder -o out/ does not exist` instead of an
+  operating-system error, and `-o <file>` with a policy zip holding one policy now writes
+  that file; before, the option was ignored without a word.
+- **The classic Cisco IOS scope warning reaches the console and the GUI**, not only the
+  run log: the route note now says the scope covers every Cisco node, routers and
+  switches alike, and how to narrow it (in both GUIs: type a narrower scope into the NCM
+  node scope box, since they have no `MachineType` field). An import with any
+  vendor-only scope (classic IOS, or a vendor such as Juniper that has no platform table)
+  also prints the `MachineType` values the vendor's nodes report.
+- **The suggested SCM node query is narrower.** For a Windows STIG it matches the version
+  in the benchmark title (`MachineType LIKE '%Windows%2022%'`, `'%Windows 11%'`) and
+  agent nodes only (`ObjectSubType = 'Agent'`). On the 2026.4.1 server this was checked
+  against, Windows nodes report `MachineType` values such as `Windows 2022 Server` and
+  `Windows 11 Workstation`, `ObjectSubType` is `Agent` or `WMI`, and SCM policies
+  assigned to WMI-polled nodes stayed Unknown with the polling error "Agent missing".
+  Other operating systems keep the earlier query.
+- **Help text**: `import` names both modules, `--mode` says what each mode means for SCM,
+  and `test` points an SCM user at `evaluate`. `test` (`-Test`) now refuses an SCM policy,
+  or a benchmark that routes to SCM, before it asks for a config or connects. Before, the
+  Python edition connected before refusing a benchmark that routes to SCM, and the
+  PowerShell edition gave one message for both cases.
+- **PowerShell edition: connecting to a server works under Windows PowerShell 5.1.** The
+  connection check read the one-row answer to its version query as a list, which
+  `Set-StrictMode -Version 2` refuses for a single row read from SWIS JSON ("The property
+  'Count' cannot be found on this object"). Every command that connects (import, `-Test`,
+  `-Remove`, `-Audit`, `-Evaluate`) stopped there, and the same function backs the GUI's
+  connection check. The SCM import's read-back of the stored rule count had the same fault,
+  after `ImportPolicy` had already created the policy. Both date from the edition's first
+  release; the offline tests stubbed SWIS with hashtables, whose `Count` is their key count,
+  so they passed. A test now answers at the REST layer with the objects the server sends.
+  `-Audit -Name` without `-Path` also failed before connecting, and now reads by name.
+- **Verified live on 2026.4.1 (2026-12-06), both editions.** On the Windows Server 2025
+  policy from 2.3.0 (assigned to two agent nodes), `evaluate --no-poll` printed 21 passed
+  and 270 failed per node, split into 21 passed and 44 failed registry checks and 226
+  failed attestations, the counts `Orion.PolicyEngine.AssignedPolicy` holds. Re-evaluating
+  one already-assigned node took about two minutes in each edition: the node's newest rule
+  time moved forward, the fourth check saw it, the counts did not change, and the two
+  editions' `--csv` files were byte for byte the same (291 rows). Read-only runs on three
+  more policies printed the same lines in both editions, including a policy assigned to a
+  single node and a node with an SCM polling error (type 4) and 278 rule evaluation errors.
+  **Unverified:** `evaluate` assigning a policy to a node it was not assigned to (the
+  `AssignToEntity` call itself was verified by hand in 2.3.0) and a wait that runs out.
 
 ## What changed in 2.3.0
 
@@ -488,11 +565,16 @@ the checks read it.
    then repeat with `--yes`. The log's `remove` lines list what was deleted and kept, and
    `SELECT PolicyReportID, Name FROM Cirrus.PolicyReports WHERE Name LIKE 'U_Cisco%'`
    no longer returns the report.
-7. **Linux SCM.** Convert or import one RHEL or Ubuntu STIG and follow
+7. **Windows SCM.** Import a Windows Server STIG with `--mode heuristic`, then
+   `evaluate --policy-id <printed PolicyID> --node-id <one agent node> --dry-run`, read the
+   plan, and run it without `--dry-run`. Expect the node evaluated within the wait, the
+   registry checks split into passed and failed, every attestation failed, and no rule
+   evaluation errors; `evaluate --no-poll` afterwards reads the same counts.
+8. **Linux SCM.** Convert or import one RHEL or Ubuntu STIG and follow
    [Testing Linux STIGs in SCM](#testing-linux-stigs-in-scm) on one test node: the intended
    state is `Orion.PolicyEngine.AssignedRule.Status` `2` (failed); `0` or rows in
    `Orion.PolicyEngine.AssignedRuleError` mean the probe did not collect on Linux.
-8. **The `_v2` upgrade path.** Import the same package again without `--suffix`: it must
+9. **The `_v2` upgrade path.** Import the same package again without `--suffix`: it must
    be refused before anything is written, naming what collided and suggesting `_v2`. Import
    it with `--suffix _v2 --disabled`, check that both reports exist with different
    `PolicyId`s and rule ids, remove the `_v1` report as in step 6, and check that the
@@ -511,7 +593,8 @@ One window: server IP/FQDN + SWIS port, username/password, an **API token** fiel
 taking **up to 10 STIG files per batch** (zip, xccdf `.xml`, `.xsl`, SCM policy
 `.yaml`/`.scm-policy.yaml`, a legacy policy `.scm-profile`, or a URL), the
 **Compliance target** dropdown, the **NCM node scope** box (`auto`, or a WHERE clause like
-`--node-where`), a
+`--node-where`), the **Rule mode** dropdown (`--mode`: *manual*, *heuristic*, which drafts
+NCM patterns and, for a Windows SCM policy, registry checks, or *blocks*), a
 **Import the NCM report disabled (no caching) so it can be reviewed first** checkbox
 (the CLI's `--disabled` / PowerShell's `-ImportDisabled`), a **Name suffix** box (`_v1`
 by default, the CLI's `--suffix`) and an **Import even when the NCM node scope matches no
@@ -637,6 +720,82 @@ builds of `remove` deleted only the report row and left its policies and rules o
 those orphans have no report left to find them by, and this tool does not search for
 them.
 
+### Evaluating an SCM policy
+
+```bash
+# Import a Windows STIG with registry checks, then assign it to two agent nodes,
+# evaluate it now and read the results (the PolicyID is printed by the import)
+python3 disa_stig_tool.py import U_MS_Windows_Server_2022_V2R10_STIG.zip --mode heuristic \
+    --host orion.example.com --api-token
+python3 disa_stig_tool.py evaluate --policy-id 12 --node-id 40 --node-id 43 \
+    --host orion.example.com --api-token --csv results.csv
+
+# Later: read the current results of every node the policy is assigned to
+python3 disa_stig_tool.py evaluate --policy-id 12 --no-poll --host orion.example.com --api-token
+```
+
+(PowerShell: `.\disa_stig_tool.ps1 -Evaluate -PolicyId 12 -NodeId 40,43 -Server
+orion.example.com -ApiToken -CsvFile results.csv`.)
+
+`evaluate` works on one SCM policy, given by `--policy-id` or its exact `--policy-name`
+(an unknown name is answered with the policies whose names start with it). The nodes are
+the `--node-id` values, at most 100, or, without any, the nodes the policy is already
+assigned to, up to 100: the assignments are read with `TOP 100`, and when the policy is
+assigned to more nodes than that, a warning says how many and that only the first 100
+the server lists are evaluated, so pass `--node-id` to choose. A `--node-id` node outside
+those 100 rows is checked for an assignment on its own, so it is never assigned twice.
+In PowerShell, several NodeIDs are one comma-separated value (`-NodeId 40,43`); a second
+value after a space (`-NodeId 40 43`) is refused rather than dropped. Every node is looked
+up before anything is written: an unknown NodeID stops the run, and a node that is not
+polled by an agent (`Orion.Nodes.ObjectSubType` other than `Agent`) gets a warning,
+because SCM left such nodes Unknown on the server this was checked against.
+
+Then, unless `--no-poll`: `AssignToEntity(policyId, nodeUri, null)` for each node the
+policy is not yet assigned to, and `PollNowAndEvaluate(policyId, nodeUri)` for every
+node. The command waits up to `--wait` seconds (600 by default, at most 7200; `0` does not
+wait), checking every 30 seconds. A node counts as evaluated when the newest
+`Orion.PolicyEngine.AssignedRule.LastUpdate` of its rules is later than it was before the
+evaluation started; on 2026.4.1 a re-evaluation of an already-evaluated node kept every
+status and moved `LastUpdate` forward for all of the node's rules at once, two to three
+minutes after `PollNowAndEvaluate` in the runs observed, while a new assignment shows every rule Unknown until
+its first evaluation. `--dry-run` prints which nodes would be assigned and evaluated and
+changes nothing; `--no-poll` assigns nothing and starts nothing, and only reads: a node
+the policy is not assigned to is skipped with a note, and when none of the nodes is
+assigned the run stops with an error.
+
+The report, per node:
+
+```
+node 41 <caption>: 21 passed, 270 failed, 0 unknown of 291 rule(s), evaluated 2026-12-07 04:10:59.295 (server time)
+  registry checks: 21 passed, 44 failed, 0 unknown
+  manual-review attestations: 0 passed, 226 failed, 0 unknown
+```
+
+followed by rule evaluation errors (their titles and counts) and the node's SCM polling
+errors when there are any, then the totals. A status other than passed, failed and
+unknown (a disabled or waived rule, for example) is counted under the name the server
+gives it. **Unverified:** the schema describes `StatusName` as localized, and the counts
+match the English names `Passed`, `Failed` and `Unknown`; only an English console was
+checked. A rule is a **manual-review attestation** when it is the probe this tool
+generates (a `!matches` condition whose expression is `<V-id> reviewed: True`, whatever
+its source, so a `--scm-probe-template` policy counts too), a **registry check** when its
+condition otherwise reads `!scm.registry`, and **other** otherwise (a rule made by hand or
+a built-in one). Attestations fail by design until an engineer reviews each rule
+([Why un-reviewed SCM rules show Failed](#why-un-reviewed-scm-rules-show-failed)), so a
+failed rule is a compliance result, not an error: the exit code is 0. It is non-zero when
+the wait ran out before every node was evaluated; the results printed for those nodes are
+then the previous evaluation's, and `evaluate --no-poll` reads them later.
+
+`--csv FILE` writes UTF-8 without a byte-order mark, CRLF line ends, every field quoted,
+with the columns `NodeID, Node, RuleID, DisplayId, Rule, Kind, Status, Enabled,
+DetailsUrl` (`DetailsUrl` is the console path of that rule's result on that node). A field
+that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, so a
+spreadsheet does not run a rule name as a formula. Both editions write the same bytes.
+
+`evaluate` reads results, never the collected values themselves (see
+[Security rules](#security-rules)): to see which value a failed registry check found, open
+the rule's `DetailsUrl` in the web console.
+
 ### CLI parameters in both editions
 
 | Python (`disa_stig_tool.py <command>`) | PowerShell (`disa_stig_tool.ps1`) | Meaning |
@@ -645,6 +804,10 @@ them.
 | `import <path>` | `-Server <host> -Path <paths>` | Import over SWIS |
 | `test <path>` | `-Test -Server <host> -Path <paths>` | `TestRule` dry run; creates nothing |
 | `remove --name <n>` | `-Remove -Name <n> -Server <host>` | Undo an import (see above) |
+| `evaluate` | `-Evaluate -Server <host>` | Assign an SCM policy, evaluate it now and report per node ([details](#evaluating-an-scm-policy)) |
+| `--policy-id N` / `--policy-name <n>` | `-PolicyId N` / `-PolicyName <n>` | The SCM policy `evaluate` works on |
+| `--node-id N` (repeatable) | `-NodeId N,N` | Nodes for `evaluate`; default: the nodes the policy is assigned to, up to 100 |
+| `--no-poll` / `--wait SECONDS` / `--csv FILE` | `-NoPoll` / `-Wait SECONDS` / `-CsvFile FILE` | `evaluate`: read only; how long to wait (600 by default, `0` does not wait); write one row per node and rule |
 | `parse <path>` | none | Summarize a package |
 | `download <package>` | none | Fetch a package from DISA's mirror |
 | `--name` | `-Name` | Report name base (`<name> - <benchmark id>`) with convert, import and test; the exact report name with remove |
@@ -657,18 +820,18 @@ them.
 | `--suffix _vN` | `-Suffix _vN` | Version suffix on every name and id seed (`_v1` by default) |
 | `--scm-probe-template FILE` | `-ScmProbeTemplate FILE` | Replace the SCM attestation probe's source block ([Linux testing](#testing-linux-stigs-in-scm)) |
 | `--config-type` | `-ConfigType` | Config type the rules scan (`Any`, `Running`, `Startup`, ...) |
-| `--mode manual\|heuristic\|blocks` | `-Mode manual\|heuristic\|blocks` | Sentinel, one drafted line, or the check text's configuration example blocks as an Advanced Config Search. For a Windows SCM policy, `heuristic` drafts registry checks (2.3.0) |
+| `--mode manual\|heuristic\|blocks` | `-Mode manual\|heuristic\|blocks` | Sentinel, one drafted line, or the check text's configuration example blocks as an Advanced Config Search. For a Windows SCM policy, `heuristic` drafts registry checks (2.3.0); `manual` and `blocks` generate manual-review attestations |
 | `--pattern-drafts FILE` | `-PatternDrafts FILE` | Patterns per rule id from a reviewed (or generated) pattern-drafts JSON file; they override the mode for the rules named |
 | `--write-pattern-drafts FILE` | `-WritePatternDrafts FILE` | Write the patterns this run produced, with each rule's check text, as a pattern-drafts JSON file to edit and pass back |
 | `--disabled` | `-ImportDisabled` | `ReportStatus` `Disabled`, no caching; honored by convert too |
 | `--no-cache` | `-NoCache` | Import without `StartCaching` |
 | `--no-rollback` | `-NoRollback` | Keep what a failed import created |
 | `--config-file` / `--config-id` / `--limit` | `-ConfigFile` / `-ConfigId` / `-Limit` | Inputs for `test` |
-| `--dry-run` / `--yes` | `-DryRun` / `-Yes` | Preview or confirm `remove` |
+| `--dry-run` / `--yes` | `-DryRun` / `-Yes` | Preview or confirm `remove`; `--dry-run` / `-DryRun` also previews `evaluate` |
 | `--host` / `--port` / `--user` | `-Server` / `-Port` / `-Username` (or `-WindowsAuth`) | Connection; the password comes from `SWIS_PASSWORD` or a prompt in both |
 | `--api-token` | `-ApiToken` | Authenticate with a SWIS API token (platform 2026.4+) instead of `--user` / `-Username`; the token comes from `SWIS_API_TOKEN` or a prompt in both, never the command line |
 | `--pin-server-cert` / `--insecure` / `--ca-file` | `-PinServerCert` / `-Insecure` / none | TLS trust |
-| `-o` / `--output` | none | Output file for a convert that yields one NCM report or SCM policy (ignored, with a warning, when there are several) |
+| `-o` / `--output` | none | Output file for a convert that yields one NCM report or SCM policy (ignored, with a warning, when there are several), or an existing folder to write every converted file into (2.4.0) |
 | `--log-file PATH` | `-LogFile PATH` | Where the [run log](#run-log) goes (default below) |
 | `--log-level debug\|info\|warn` | `-LogLevel debug\|info\|warn` | Run log detail; `info` by default |
 
@@ -929,7 +1092,9 @@ the rule an open action item carrying the STIG's check and fix text until an eng
 verifies the setting and replaces or disables the rule. Nothing in a generated policy
 changes server configuration. SCM policies carry no node scope in the file —
 assignment is per node after import — so the tool prints the `Orion.Nodes` query
-(by `MachineType` for the detected OS) that lists the nodes to assign.
+that lists the nodes to assign (by `MachineType` for the detected OS; for Windows, the
+version in the benchmark title and agent nodes only, since 2.4.0) and the
+[`evaluate`](#evaluating-an-scm-policy) command that assigns and evaluates the new policy.
 
 The probe comes from a per-OS table. Windows STIGs (Windows, SQL Server, IIS, Exchange)
 get the `!scm.powershell` attestation, the source type SolarWinds' own shipped STIG
@@ -1008,7 +1173,8 @@ with `!equals`/`!matches` conditions). The import needs no translation at all: t
 verb `Orion.PolicyEngine.Policy.ImportPolicy(yaml)` takes the file text verbatim and
 returns the new PolicyID. The tool refuses to import when a policy with the same name
 **or** the same `uniqueId` already exists, then leaves assignment to you: Settings → SCM
-Settings → Policies (or the `AssignToEntity` verb). Preview parses nothing server-side —
+Settings → Policies, the `AssignToEntity` verb, or this tool's
+[`evaluate`](#evaluating-an-scm-policy). Preview parses nothing server-side:
 it just scans the YAML for the policy name, rule ids and severities. The
 [SCM export audit](../../docs/modules/scm-policy-portability-audit.md) documents
 additional database sources, numeric comparisons, status translations, dependencies,
@@ -1161,9 +1327,15 @@ command line.
   a server answers `GetPolicyReport` for an id that does not exist is not documented).
 - **SCM configuration text stays on the server.** The tool never reads
   `Orion.SCM.Results.ElementContents` (collected file/config content) or any other
-  config-bearing API — the only SCM data it touches is policy metadata. Any future
-  feature that would retrieve configuration content will be an explicit
-  `includeConfigText`-style opt-in, defaulting to hashes and metadata.
+  config-bearing API. The SCM data it touches is policy and rule metadata and, for
+  `evaluate` (2.4.0), assignment rows, each rule's status (`StatusName`, `LastUpdate`,
+  `DetailsUrl`), rule evaluation error titles and counts, node identity (`Caption`,
+  `MachineType`, `ObjectSubType`, `Uri`) and the node's SCM polling error type and
+  message. It does not read `Orion.SCM.Results.ElementMetadata` or `PolledElements`, a
+  rule's `StatusDescription`, or an evaluation error's message or description, any of
+  which may carry a collected value. Any future feature that would retrieve
+  configuration content will be an explicit `includeConfigText`-style opt-in, defaulting
+  to hashes and metadata.
 
 ## Safety posture
 
@@ -1250,7 +1422,9 @@ identifiers, discussion and check text, and the Fix Text under `Fix:`. The remed
 script stays empty until an engineer writes reviewed commands into it.
 
 SCM: assign the imported policy to nodes under Settings → SCM Settings → Policies, then
-My Dashboards → Home → Server Configuration shows per-node, per-rule pass/fail.
+My Dashboards → Home → Server Configuration shows per-node, per-rule pass/fail. Or run
+[`evaluate`](#evaluating-an-scm-policy), which assigns, evaluates and prints the counts
+per node, with `--csv` for every rule.
 
 ---
 
@@ -1265,6 +1439,7 @@ My Dashboards → Home → Server Configuration shows per-node, per-rule pass/fa
 | NCM fallback | Only after documented 400 rejections: nested `AddPolicyReport(report, importFlag)` in console-export XML, verified with `GetPolicyReport`; a nested report that fails verification is removed the way `remove` does it (after the `IN @ids` probe), skipping ids that existed before. If every wire format is refused, console-importable `.ncm-report.xml` files are written for the reports not yet imported |
 | NCM undo (`remove`) | Name query on `Cirrus.PolicyReports` → permission preflight (not on `--dry-run`) → `IN @ids` sanity probe on the report → `GetPolicyReport(reportId, exportFlag)` per report → membership and sharing queries on `Cirrus.PolicyAssignment` and `Cirrus.PolicyRuleAssignment` → `DeletePolicyReports(ids, false)` → `DeletePolicies(unsharedIds, false)` → `DeletePolicyRules(unsharedIds)` → read-back of all three |
 | SCM (server STIGs / `.yaml` / `.scm-policy.yaml` / legacy policy `.scm-profile`) | For converted STIGs, before any import: `Name`/`UniqueId` query per policy and, after the `IN @ids` probe, a rule `UniqueId` lookup on `Orion.PolicyEngine.Rule` → per policy: collision check query on `Orion.PolicyEngine.Policy` by `Name` **and** `UniqueId` → `ImportPolicy(yaml)` → rule-count read-back on `Orion.PolicyEngine.Rule` |
+| SCM `evaluate` | Policy by `PolicyID` or `Name` on `Orion.PolicyEngine.Policy` (an unknown name: `Name LIKE` listing) → assignments and their counts on `Orion.PolicyEngine.AssignedPolicy` (`TOP 100`; when 100 rows come back, the assignment count for the default targets, or one assignment row per `--node-id` node outside them) → per node: `NodeID, Caption, MachineType, ObjectSubType, Uri` on `Orion.Nodes`. Then, unless `--no-poll` or `--dry-run`: `AssignToEntity(policyId, nodeUri, null)` per node not yet assigned → per node: `MAX(LastUpdate)` on `Orion.PolicyEngine.AssignedRule` joined to `Orion.PolicyEngine.Rule`, then `PollNowAndEvaluate(policyId, nodeUri)` → the same `MAX(LastUpdate)` query every 30 seconds until it moves or `--wait` runs out. Then per node: rule status rows (`StatusName`, `LastUpdate`, `DetailsUrl` with the rule's `RuleID`, `DisplayId`, `Name`, `Enabled`, `ConditionYAML`), error titles and counts on `Orion.PolicyEngine.AssignedRuleError`, and `Type, Message` on `Orion.SCM.Results.NodesPollingErrors` |
 | NCM undo by a name that does not exist | `Name LIKE` listing on `Cirrus.PolicyReports` to name the reports that start with it (usually the same name with its suffix) |
 | Test connection | `Orion.Engines` version query + `Metadata.Entity` counts for the `Cirrus.` and `Orion.PolicyEngine.` namespaces |
 
@@ -1411,8 +1586,12 @@ All verbs live on `Orion.PolicyEngine.Policy`; positional JSON bodies.
 | `PollNowAndEvaluate` | `(policyId, entityUri)` | Collect and evaluate every rule against that node now |
 | `UnassignFromEntity` | `(policyId, entityUri)` | Removal |
 
-The tool imports and stops there; assignment and evaluation are console (or
-`AssignToEntity`) steps, because which nodes a STIG applies to is an operator decision.
+An import stops after the policy is created, because which nodes a STIG applies to is
+an operator decision. Since 2.4.0 `evaluate` carries out that decision once it is made:
+it assigns the policy to the nodes named with `--node-id`, never to nodes it chose, and
+calls `PollNowAndEvaluate` ([Evaluating an SCM policy](#evaluating-an-scm-policy)). The
+tool never calls `UnassignFromEntity`; an assignment is undone in the console or with that
+verb.
 
 The tool checks both `Name` and `UniqueId` before importing, then reads the rule count
 back from `Orion.PolicyEngine.Rule`, because `ImportPolicy` returning an id is not by

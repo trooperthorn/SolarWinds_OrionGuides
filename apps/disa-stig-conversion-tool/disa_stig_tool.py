@@ -52,6 +52,11 @@ See the "Run log" section of README.md.
         python disa_stig_tool.py audit U_Cisco_IOS_Router_Y26M07_STIG.zip \\
             --host orion.example.com --user admin
 
+    Assign an imported SCM policy to a node, evaluate it now and report the passed,
+    failed and unknown rules (2.4.0; --no-poll only reads the current results):
+        python disa_stig_tool.py evaluate --policy-id 12 --node-id 41 \\
+            --host orion.example.com --api-token
+
 What the import produces
 ------------------------
 
@@ -120,7 +125,7 @@ import zlib
 
 # One version for the tool, shared by both editions (disa_stig_tool.ps1 carries the
 # same number). It is written into every log file's start-of-run line.
-TOOL_VERSION = "2.3.0"
+TOOL_VERSION = "2.4.0"
 USER_AGENT = f"disa-stig-conversion-tool/{TOOL_VERSION}"
 
 DEFAULT_PORT = 17774
@@ -893,6 +898,15 @@ def load_probe_template(path):
     return lines
 
 
+# What every manual-review attestation rule's !matches expression ends in, after the
+# probe id: "V-1 reviewed: True". The probe prints "V-1 reviewed: False", so the rule
+# fails until an engineer replaces or disables it. A --scm-probe-template replaces only
+# the source block, so a template policy carries the same expression. evaluate (2.4.0)
+# recognizes an attestation by this text in the rule's stored ConditionYAML, which is
+# why the generator and the classifier share the constant.
+SCM_ATTESTATION_MARKER = " reviewed: True"
+
+
 def scm_probe_lines(probe_id, stig_id, template=None):
     """The ``source:`` block of one generated rule, indented for the rule's condition."""
     if template:
@@ -968,6 +982,32 @@ def scm_registry_check(check_text):
         return None
     return {"key": "HKEY_LOCAL_MACHINE\\" + path + "\\", "name": name, "expected": expected,
             "allow_missing": bool(m.group(4))}
+
+
+def scm_registry_checks(benchmark, os_family="windows", mode="manual"):
+    """{rule index: scm_registry_check result} for every rule xccdf_to_scm_yaml turns into
+    a registry check: only in heuristic mode, only for the Windows family, and only where
+    the check text states one exact value. The generator and every count the tool prints
+    (scm_rule_split) use this one decision, so a printed count cannot disagree with the
+    file."""
+    if mode != "heuristic" or os_family != "windows":
+        return {}
+    checks = {}
+    for i, r in enumerate(benchmark["rules"]):
+        found = scm_registry_check(r["check_content"])
+        if found:
+            checks[i] = found
+    return checks
+
+
+def scm_rule_split(n_rules, n_checks):
+    """An SCM policy's rule count as the console states it: how many rules are registry
+    checks and how many are manual-review attestations when any check was drafted,
+    otherwise the plain count of manual-review rules."""
+    if n_checks:
+        return (f"{n_rules} rules ({n_checks} registry checks, {n_rules - n_checks} "
+                "manual-review attestations)")
+    return f"{n_rules} manual-review rules"
 
 
 def scm_registry_lines(check):
@@ -1186,14 +1226,19 @@ def scm_inputs(path, log=None):
     return None
 
 
-def write_scm_policy_members(items, folder, log=print):
+def write_scm_policy_members(items, folder, log=print, path=None):
     """Offline conversion of a policy zip: write every policy member into ``folder``
     byte for byte (the file is already the import payload, so nothing is re-encoded),
-    under a sanitized copy of its own name. Returns the paths written."""
+    under a sanitized copy of its own name. ``path`` (convert -o naming a file) is
+    where the member goes when the zip holds exactly one; with several it is not used,
+    and the caller says so (output_ignored). Returns the paths written."""
     written = []
     for it in items:
-        stem, ext = os.path.splitext(it["label"])
-        out = os.path.join(folder, safe_file_name(stem, ext.lower() or ".yaml"))
+        if path and len(items) == 1:
+            out = path
+        else:
+            stem, ext = os.path.splitext(it["label"])
+            out = os.path.join(folder, safe_file_name(stem, ext.lower() or ".yaml"))
         with open(out, "wb") as fh:
             fh.write(it["raw"])
         _bump("files_written")
@@ -3652,11 +3697,26 @@ def ncm_offline_summary(reports, files):
 
 def scm_import_summary(entries, what="imported"):
     """The lines the log view shows after an SCM run: each policy's name and rule
-    count, then the totals. ``entries`` is [(policy name, policy id or None, rules)]."""
-    lines = [f"SCM policy \"{name}\"" + (f" (PolicyID {pid})" if pid is not None else "")
-             + f" — {n} rules defined" for name, pid, n in entries]
-    lines.append(f"SCM totals: {len(entries)} policy(ies), {sum(n for _a, _b, n in entries)} "
-                 f"rule(s) {what}")
+    count, then the totals. ``entries`` is [(policy name, policy id or None, rules)], or
+    (2.4.0) [(name, id, rules, registry checks)] for a policy this tool converted, whose
+    lines state the split (scm_rule_split). A ready-made policy's rules are whatever its
+    author wrote, so its line, and a total that includes it, keep the plain count."""
+    lines = []
+    for entry in entries:
+        name, pid, n = entry[:3]
+        checks = entry[3] if len(entry) > 3 else None
+        count = f"{n} rules defined" if checks is None else f"{scm_rule_split(n, checks)} defined"
+        lines.append(f"SCM policy \"{name}\"" + (f" (PolicyID {pid})" if pid is not None else "")
+                     + f" — {count}")
+    total = sum(entry[2] for entry in entries)
+    if entries and all(len(entry) > 3 and entry[3] is not None for entry in entries):
+        total_checks = sum(entry[3] for entry in entries)
+        rules = (f"{total} rule(s) ({total_checks} registry checks, {total - total_checks} "
+                 "manual-review attestations)" if total_checks
+                 else f"{total} manual-review rule(s)")
+    else:
+        rules = f"{total} rule(s)"
+    lines.append(f"SCM totals: {len(entries)} policy(ies), {rules} {what}")
     return lines
 
 
@@ -4130,6 +4190,37 @@ SERVER_OSES = {
 }
 UNKNOWN_SERVER_OS = ("(OS not recognized)", "MachineType LIKE '%'", "unknown")
 
+# The node query printed after an SCM import (2.4.0), narrower than SERVER_OSES, which
+# still decides the routing. Observed on a 2026.4.1 server: Windows nodes report
+# MachineType values such as "Windows 2022 Server", "Windows 2025 Server" and
+# "Windows 11 Workstation", Orion.Nodes.ObjectSubType is "Agent" for agent nodes and
+# "WMI" for WMI-polled ones, and SCM left policies assigned to WMI-polled nodes Unknown
+# with the polling error "Agent missing". Whether other families need an agent was not
+# checked, so they keep the SERVER_OSES condition unchanged.
+_WINDOWS_VERSION = re.compile(r"windows (?:server )?(20[0-9][0-9]|1[01])\b", re.IGNORECASE)
+SCM_AGENT_CONDITION = "ObjectSubType = 'Agent'"
+SCM_AGENT_NOTE = ("(agent nodes only: on the server this tool was checked against, SCM left "
+                  "nodes polled over WMI Unknown with the polling error \"Agent missing\")")
+
+
+def scm_node_where(benchmark, os_info):
+    """The Orion.Nodes condition selecting the nodes one converted SCM policy is for.
+
+    Windows family: the version the benchmark title names ("Windows Server 2022" gives
+    MachineType LIKE '%Windows%2022%', "Windows 11" gives '%Windows 11%', none keeps
+    '%Windows%'), and agent nodes only. Any other family: the os_info condition as is.
+    """
+    if os_family(os_info) != "windows":
+        return os_info[1]
+    m = _WINDOWS_VERSION.search(benchmark.get("title") or "")
+    if not m:
+        where = "MachineType LIKE '%Windows%'"
+    elif m.group(1).startswith("20"):
+        where = f"MachineType LIKE '%Windows%{m.group(1)}%'"
+    else:
+        where = f"MachineType LIKE '%Windows {m.group(1)}%'"
+    return f"{where} AND {SCM_AGENT_CONDITION}"
+
 
 def detect_target(benchmarks, source_name):
     """Return ('network', vendor_or_None) or ('server', (os, swql, family)) or (None, None).
@@ -4187,8 +4278,13 @@ CISCO_PLATFORMS = (
     ("IOS", re.compile(r"\bios\b"), None),
 )
 TENTATIVE_NOTE = "Tentative: MachineType values to be verified against a live server"
-VENDOR_ONLY_NOTE = ("MachineType holds the hardware model, not the operating system, on the "
-                    "server this was checked against, so no MachineType pattern is added")
+VENDOR_ONLY_REASON = ("MachineType holds the hardware model, not the operating system, on the "
+                      "server this was checked against")
+VENDOR_ONLY_NOTE = VENDOR_ONLY_REASON + ", so no MachineType pattern is added"
+# 2.4.0: the advice travels in the route note itself, which every caller prints (convert,
+# import, test, parse and the GUI), instead of only in a log-file warning.
+VENDOR_ONLY_ADVICE = ("Pass --machine-type with a hardware model your nodes report (for example "
+                      "'Cisco 19%') or --node-where to narrow it.")
 SCOPE_VALUE_MAX = 200
 
 
@@ -4346,12 +4442,22 @@ SCOPE_SAMPLE_SWQL = ("SELECT TOP 25 Vendor, MachineType, COUNT(NodeID) AS N FROM
                      "WHERE Vendor = @vendor GROUP BY Vendor, MachineType ORDER BY MachineType")
 
 
+def scope_is_vendor_only(scope):
+    """True for a generated scope with a vendor and no MachineType condition, such as the
+    classic Cisco IOS scope: it selects every node of that vendor, so the operator needs
+    to see which hardware models that is (scope_preflight prints them)."""
+    return bool(scope and scope.get("vendor") and not scope.get("machine_type")
+                and not scope.get("explicit"))
+
+
 def scope_preflight(swis, scope, allow_empty=False, log=print):
     """Count the nodes the scope selects, before anything is written.
 
     Logs the NCM SQL and the SWQL form of the same condition, the count, and (when a
     vendor is known) up to 25 MachineType values that vendor's nodes report, which is
-    how the Tentative platform table gets checked. Zero matching nodes refuses the
+    how the Tentative platform table gets checked. For a vendor-only scope
+    (scope_is_vendor_only) those values also go to ``log`` (2.4.0), because the scope
+    reaches every model the vendor's nodes report. Zero matching nodes refuses the
     import (ScopeError) unless ``allow_empty``. A count that cannot be run (an NCM SQL
     fragment that is not valid SWQL, a permission error) is logged as inconclusive
     and the import goes on. Returns the count, or None when it could not be taken.
@@ -4373,10 +4479,14 @@ def scope_preflight(swis, scope, allow_empty=False, log=print):
             sample = swis.query(SCOPE_SAMPLE_SWQL, {"vendor": scope["vendor"]}) or []
             seen = "; ".join(f"{_row_value(r, 'MachineType')} ({_row_value(r, 'N')})"
                              for r in sample if isinstance(r, dict))
-            log_event("scope", f"MachineType values reported by Vendor '{scope['vendor']}' nodes "
-                               f"(up to 25): {seen or 'none'}"
-                               + (f" - {TENTATIVE_NOTE}" if scope.get("platform")
-                                  and scope.get("machine_type") else ""))
+            if scope_is_vendor_only(scope):
+                _say(log, "scope", f"Vendor '{scope['vendor']}' nodes by MachineType: "
+                                   f"{seen or 'none'}")
+            else:
+                log_event("scope", f"MachineType values reported by Vendor '{scope['vendor']}' "
+                                   f"nodes (up to 25): {seen or 'none'}"
+                                   + (f" - {TENTATIVE_NOTE}" if scope.get("platform")
+                                      and scope.get("machine_type") else ""))
         except (SwisError, ValueError, TypeError) as exc:
             log_event("scope", f"could not sample MachineType values: {exc}", "warn")
     if count:
@@ -4472,12 +4582,7 @@ def xccdf_to_scm_yaml(benchmark, suffix=DEFAULT_SUFFIX, os_family="windows", pro
     name = scm_policy_name(benchmark, suffix)
     policy_uid = scm_policy_uid(benchmark, suffix)
     scap = scm_is_scap(benchmark)
-    checks = {}
-    if mode == "heuristic" and os_family == "windows":
-        for i, r in enumerate(benchmark["rules"]):
-            found = scm_registry_check(r["check_content"])
-            if found:
-                checks[i] = found
+    checks = scm_registry_checks(benchmark, os_family, mode)
     total = len(benchmark["rules"])
     if checks:
         about = (f"{len(checks)} of {total} rules read one registry value named in the STIG check "
@@ -4533,7 +4638,7 @@ def xccdf_to_scm_yaml(benchmark, suffix=DEFAULT_SUFFIX, os_family="windows", pro
                                + (" or missing" if checks[i]["allow_missing"] else ""), "debug")
         else:
             lines += ["  condition: !matches",
-                      f"    expression: {_yq(probe_id + ' reviewed: True')}",
+                      f"    expression: {_yq(probe_id + SCM_ATTESTATION_MARKER)}",
                       ] + scm_probe_lines(probe_id, r["stig_id"], probe_template)
     log_event("build", f"SCM policy \"{name}\" uniqueId {policy_uid}: "
                        f"{total - len(checks)} manual-review rule(s)"
@@ -4666,10 +4771,13 @@ def resolve_route(target, benchmarks, source_name, node_where=None, vendor=None,
                 f"looks like a server STIG); node scope {where}")
     elif scope["explicit"]:
         note = f"target: NCM — node scope {where} (--node-where)"
+    elif scope["platform"] and not scope["machine_type"]:
+        note = (f"target: NCM — vendor {scope['vendor']}, platform {scope['platform']} detected, "
+                f"node scope {where}: every {scope['vendor']} node, routers and switches alike "
+                f"({VENDOR_ONLY_REASON}). {VENDOR_ONLY_ADVICE}")
     elif scope["platform"]:
         note = (f"target: NCM — vendor {scope['vendor']}, platform {scope['platform']} "
-                f"detected, node scope {where} "
-                f"({TENTATIVE_NOTE if scope['machine_type'] else VENDOR_ONLY_NOTE})")
+                f"detected, node scope {where} ({TENTATIVE_NOTE})")
     else:
         note = f"target: NCM — vendor {scope['vendor']}, node scope {where} ({scope['how']})"
     log_event("route", note)
@@ -4714,12 +4822,16 @@ def cmd_build(args):
             return
         # A policy zip: the members are already import payloads, so offline
         # conversion unpacks them unchanged for the console or a later import.
-        output_ignored(getattr(args, "output", None), len(items), "SCM policies")
-        write_scm_policy_members(items, ".", log=print)
+        out_kind, output = output_target(getattr(args, "output", None))
+        if out_kind != "dir":
+            output_ignored(output, len(items), "SCM policies")
+        write_scm_policy_members(items, output if out_kind == "dir" else ".", log=print,
+                                 path=output if out_kind == "file" else None)
         print("import with:  disa_stig_tool.py import <the zip or one file> …  or through "
               "the web console: Settings → SCM Settings → Policies → Import")
         return
     suffix = validate_suffix(getattr(args, "suffix", None))
+    out_kind, output = output_target(getattr(args, "output", None))
     template, template_path = probe_template_from_args(args)
     benchmarks = load_benchmarks(args.path)
     # Offline conversion refuses an undecidable NCM scope the same way an import does:
@@ -4727,33 +4839,38 @@ def cmd_build(args):
     kind, info, note = route_from_args(args, benchmarks)
     print(note)
     stem = os.path.splitext(os.path.basename(args.path))[0]
-    output = getattr(args, "output", None)
+    folder = output if out_kind == "dir" else ""
+    mode = getattr(args, "mode", "manual")
     if kind == "server":
         family = os_family(info)
         log_scm_probe_plan(family, template, template_path, log=print)
-        output_ignored(output, len(benchmarks), "SCM policies")
+        if out_kind != "dir":
+            output_ignored(output, len(benchmarks), "SCM policies")
         for b in benchmarks:
-            out = output if output and len(benchmarks) == 1 else \
-                scm_policy_filename(b, stem, suffix)
+            out = output if out_kind == "file" and len(benchmarks) == 1 else \
+                os.path.join(folder, scm_policy_filename(b, stem, suffix))
             # LF in both editions (2.0.0; this edition used to write CRLF on Windows).
-            write_text_file(out, xccdf_to_scm_yaml(b, suffix, family, template,
-                                                   getattr(args, "mode", "manual")))
+            write_text_file(out, xccdf_to_scm_yaml(b, suffix, family, template, mode))
+            n_checks = len(scm_registry_checks(b, family, mode))
             print(f"wrote {out}: SCM policy \"{scm_policy_name(b, suffix)}\" — "
-                  f"{len(b['rules'])} rules")
-        print("import with:  disa_stig_tool.py import <same source> --target server …")
+                  f"{scm_rule_split(len(b['rules']), n_checks)}")
+        print(f"import with:  {import_hint(args)}")
+        print("  or through the web console: Settings > SCM Settings > Policies > Import")
         return
     warning = xml_config_warning(info["where"])
     if warning:
         print(warning)
     reports = make_reports_from_args(args, benchmarks, info)
-    output_ignored(output, len(reports), "NCM reports")
+    if out_kind != "dir":
+        output_ignored(output, len(reports), "NCM reports")
     for report in reports:
-        out = write_console_file(report, path=output if output and len(reports) == 1 else None)
+        out = write_console_file(report, folder=folder or ".",
+                                 path=output if out_kind == "file" and len(reports) == 1 else None)
         n_rules = sum(len(p["AssignedPolicyRules"]) for p in report["AssignedPolicies"])
         print(f"wrote {out}: report \"{report['Name']}\" — {n_rules} rules "
               "(console-importable XML)")
-    print("import via the API with:  disa_stig_tool.py import <same source> …  "
-          "or through the web console: Compliance → Manage Policy Reports → Import")
+    print(f"import via the API with:  {import_hint(args)}")
+    print("  or through the web console: Compliance > Manage Policy Reports > Import")
 
 
 def output_ignored(output, count, what):
@@ -4763,6 +4880,65 @@ def output_ignored(output, count, what):
                             f"{what}, which are written under their own names", "warn")
 
 
+def output_target(output):
+    """Where convert -o points (2.4.0), checked before anything is written.
+
+    Returns (None, None) without -o, ("dir", path) for an existing folder, into which
+    every converted file is written under its own name, else ("file", path). A file
+    whose folder does not exist is a ValueError, because open() would otherwise fail
+    on Windows with "Permission denied", which reads like a rights problem. So is a
+    value ending in a path separator that is not an existing folder: it names a folder,
+    and writing a file at that path would fail the same way."""
+    if not output:
+        return None, None
+    if os.path.isdir(output):
+        return "dir", output
+    if output.endswith(tuple(s for s in (os.sep, os.altsep) if s)):
+        raise ValueError(f"the folder -o {output} does not exist")
+    if not os.path.isdir(os.path.dirname(os.path.abspath(output))):
+        raise ValueError(f"the folder of -o {output} does not exist")
+    return "file", output
+
+
+# The options that change what an import of the same source produces, in the order the
+# hint after an offline conversion lists them: (attribute, flag, default). -o/--output and
+# --write-pattern-drafts only matter offline, so they are never part of the hint.
+IMPORT_HINT_OPTIONS = (
+    ("target", "--target", "auto"), ("name", "--name", None),
+    ("grouping", "--grouping", "DISA STIG"), ("node_where", "--node-where", "auto"),
+    ("vendor", "--vendor", None), ("machine_type", "--machine-type", None),
+    ("suffix", "--suffix", DEFAULT_SUFFIX), ("scm_probe_template", "--scm-probe-template", None),
+    ("config_type", "--config-type", "Any"), ("mode", "--mode", "manual"),
+    ("pattern_drafts", "--pattern-drafts", None),
+)
+_HINT_NEEDS_QUOTES = re.compile(r"[\s\"'&|<>^%();]")
+
+
+def _hint_value(value):
+    """A value as the hint shows it: in double quotes when it holds white space or a
+    character a shell treats specially. Nothing inside is escaped: the hint is for
+    reading, not for shell-exact replay."""
+    text = str(value)
+    return f'"{text}"' if not text or _HINT_NEEDS_QUOTES.search(text) else text
+
+
+def import_hint(args):
+    """The import command matching an offline conversion (2.4.0): the source, then every
+    option whose value differs from its default (IMPORT_HINT_OPTIONS, then --disabled),
+    then the connection placeholder. Before 2.4.0 the hint dropped --mode, --suffix and
+    the scope, so following it after --mode heuristic imported an attestation-only
+    policy."""
+    parts = ["disa_stig_tool.py", "import", _hint_value(args.path)]
+    for attr, flag, default in IMPORT_HINT_OPTIONS:
+        value = getattr(args, attr, None)
+        if value is None or value == "" or value == default:
+            continue
+        parts += [flag, _hint_value(value)]
+    if getattr(args, "disabled", False):
+        parts.append("--disabled")
+    return " ".join(parts + ["--host", "<server>", "--api-token"])
+
+
 def import_scm_benchmarks(swis, benchmarks, os_info, log=print, suffix=DEFAULT_SUFFIX,
                           probe_template=None, template_path=None, mode="manual"):
     """Convert each benchmark to an SCM policy and import it via ImportPolicy.
@@ -4770,33 +4946,56 @@ def import_scm_benchmarks(swis, benchmarks, os_info, log=print, suffix=DEFAULT_S
     Every policy's name, uniqueId and rule uniqueIds are checked first
     (scm_collision_check), so a collision refuses the run before anything is created.
     """
-    os_name, swql, family = os_info[0], os_info[1], os_family(os_info)
+    family = os_family(os_info)
     suffix = validate_suffix(suffix)
     log_scm_probe_plan(family, probe_template, template_path, log=log)
     scm_collision_check(swis, benchmarks, suffix, log=log)
-    entries = []
+    entries, imported = [], []
     for b in benchmarks:
         yaml_text = xccdf_to_scm_yaml(b, suffix, family, probe_template, mode)
+        n_checks = len(scm_registry_checks(b, family, mode))
         policy_id, name = import_scm_policy(swis, yaml_text, log=log)
-        entries.append((name, policy_id, len(b["rules"])))
+        entries.append((name, policy_id, len(b["rules"]), n_checks))
+        imported.append((b, policy_id))
         _say(log, "scm", f"imported SCM policy \"{name}\" (PolicyID {policy_id}) — "
-                         f"{len(b['rules'])} "
-                         + ("rules (registry checks drafted where the check text allows, "
-                            "the rest manual-review)" if mode == "heuristic" and family == "windows"
-                            else "manual-review rules"))
+                         f"{scm_rule_split(len(b['rules']), n_checks)}")
     for line in scm_import_summary(entries):
         _say(log, "scm", line)
-    log_event("scope", f"SCM policies are not assigned by this tool; suggested node query: "
-                       f"SELECT NodeID, Caption, MachineType FROM Orion.Nodes WHERE {swql}")
-    log(f"Assign to your {os_name} nodes under Settings → SCM Settings → Policies "
-        "(or Orion.PolicyEngine.Policy.AssignToEntity). Find them with:")
-    log(f"  SELECT NodeID, Caption, MachineType FROM Orion.Nodes WHERE {swql}")
-    log("SCM evaluates an assigned policy once a day and on demand "
-        "(Orion.PolicyEngine.Policy.PollNowAndEvaluate). Until an engineer has "
-        "verified a check, disable that rule in the console with a reason rather "
-        "than leaving it failing: the reason is stored in "
-        "Orion.PolicyEngine.Rule.DisableReason, and disabling is global, never "
-        "per node.")
+    for line in scm_assign_advice(os_info, imported):
+        log(line)
+
+
+def scm_node_query(where):
+    """The query that lists the nodes a converted SCM policy is for (scm_node_where)."""
+    return f"SELECT NodeID, Caption, MachineType, ObjectSubType FROM Orion.Nodes WHERE {where}"
+
+
+def scm_assign_advice(os_info, imported):
+    """The lines printed after converted SCM policies were imported: where to find their
+    nodes (one query per distinct scm_node_where condition, and for Windows why only
+    agent nodes), the evaluate command for each policy, and how evaluation and disabled
+    rules work. ``imported`` is [(benchmark, policy id)]."""
+    wheres = []
+    for b, _pid in imported:
+        where = scm_node_where(b, os_info)
+        if where not in wheres:
+            wheres.append(where)
+    log_event("scope", "SCM policies are not assigned by import; suggested node query: "
+                       + " | ".join(scm_node_query(w) for w in wheres))
+    lines = [f"Assign to your {os_info[0]} nodes under Settings → SCM Settings → Policies "
+             "(or Orion.PolicyEngine.Policy.AssignToEntity). Find them with:"]
+    lines += [f"  {scm_node_query(w)}" for w in wheres]
+    if os_family(os_info) == "windows":
+        lines.append(SCM_AGENT_NOTE)
+    lines += [f"assign and evaluate with:  disa_stig_tool.py evaluate --policy-id {pid} "
+              "--node-id <NodeID> --host <server> --api-token" for _b, pid in imported]
+    lines.append("SCM evaluates an assigned policy once a day and on demand "
+                 "(Orion.PolicyEngine.Policy.PollNowAndEvaluate). Until an engineer has "
+                 "verified a check, disable that rule in the console with a reason rather "
+                 "than leaving it failing: the reason is stored in "
+                 "Orion.PolicyEngine.Rule.DisableReason, and disabling is global, never "
+                 "per node.")
+    return lines
 
 
 def auth_mode(use_api_token, user, windows_auth=False):
@@ -4847,9 +5046,16 @@ def connect(args):
 def cmd_test(args):
     """Evaluate the generated rules against a real config without importing."""
     if scm_inputs(args.path) is not None:
-        sys.exit("error: rule testing is an NCM feature; an SCM policy has no "
-                 "equivalent server-side dry run. Import it and use "
-                 "Orion.PolicyEngine.Policy.PollNowAndEvaluate against one node.")
+        sys.exit("error: rule testing is an NCM feature; for an SCM policy, import it and "
+                 "run evaluate (assigns it to nodes, evaluates now and reports the results)")
+    # The route is settled before anything connects, so a benchmark that routes to SCM
+    # is refused without asking for credentials (as the PowerShell edition does).
+    benchmarks = load_benchmarks(args.path)
+    kind, info, note = route_from_args(args, benchmarks)
+    print(note)
+    if kind == "server":
+        sys.exit("error: this benchmark routes to SCM, which has no TestRule verb. "
+                 "Force NCM with --target network if you meant to test it there.")
     config_text = None
     if args.config_file:
         with open(args.config_file, encoding="utf-8", errors="replace") as fh:
@@ -4860,12 +5066,6 @@ def cmd_test(args):
                  "FROM NCM.ConfigArchive ORDER BY DownloadTime DESC")
     validate_suffix(getattr(args, "suffix", None))
     swis = logged(connect(args))
-    benchmarks = load_benchmarks(args.path)
-    kind, info, note = route_from_args(args, benchmarks)
-    print(note)
-    if kind == "server":
-        sys.exit("error: this benchmark routes to SCM, which has no TestRule verb. "
-                 "Force NCM with --target network if you meant to test it there.")
     reports = make_reports_from_args(args, benchmarks, info)
     test_reports(swis, reports, config_text=config_text, config_id=args.config_id,
                  limit=args.limit)
@@ -5145,6 +5345,525 @@ def cmd_import(args):
     raise failure
 
 
+# ---------------------------------------------------------------------------
+# evaluate (2.4.0): assign an SCM policy to nodes, evaluate it now, report the results
+# ---------------------------------------------------------------------------
+#
+# The loop operators ran by hand after every SCM import: assign the policy to nodes,
+# start an evaluation, wait for it, and read passed, failed and unknown per node, split
+# by the kind of rule. It replaces nothing; test stays an NCM feature.
+#
+# Security boundary (README "Security rules"): evaluate reads policy and rule metadata,
+# assignment rows and their counts, rule status (StatusName, LastUpdate, DetailsUrl),
+# rule evaluation error titles and counts, node identity (Caption, MachineType,
+# ObjectSubType, Uri) and the SCM node polling error type and message. It never reads
+# Orion.SCM.Results.ElementContents, ElementMetadata or PolledElements, nor
+# AssignedRule.StatusDescription or AssignedRuleError.ErrorMessage / ErrorDescription,
+# because each of them can carry configuration values a node reported, and this tool
+# never pulls collected content off the server. Every query below names its columns,
+# so none of those can arrive by accident.
+
+EVALUATE_MAX_NODES = 100
+EVALUATE_ASSIGNED_TOP = 100     # the TOP of EVAL_ASSIGNED
+EVALUATE_MAX_WAIT = 7200
+EVALUATE_DEFAULT_WAIT = 600
+EVALUATE_INTERVAL = 30
+EVAL_POLICY_BY_ID = "SELECT PolicyID, Name, PluginName, BuiltIn FROM Orion.PolicyEngine.Policy WHERE PolicyID = @id"
+EVAL_POLICY_BY_NAME = "SELECT PolicyID, Name, PluginName, BuiltIn FROM Orion.PolicyEngine.Policy WHERE Name = @n"
+EVAL_POLICY_LIKE = "SELECT TOP 10 PolicyID, Name FROM Orion.PolicyEngine.Policy WHERE Name LIKE @p"
+EVAL_ASSIGNED = "SELECT TOP 100 EntityIDs, UnknownRulesCount, PassedRulesCount, FailedRulesCount, EvaluatedRulesCount FROM Orion.PolicyEngine.AssignedPolicy WHERE PolicyID = @p AND EntityName = 'Orion.Nodes'"
+# EVAL_ASSIGNED stops at 100 rows, so when it comes back full, a --node-id outside it is
+# checked on its own (EVAL_ASSIGNED_ONE, @n is the NodeID as a string) and the default
+# targets are counted (EVAL_ASSIGNED_COUNT) to say how many were left out.
+EVAL_ASSIGNED_ONE = "SELECT TOP 1 EntityIDs FROM Orion.PolicyEngine.AssignedPolicy WHERE PolicyID = @p AND EntityName = 'Orion.Nodes' AND EntityIDs = @n"
+EVAL_ASSIGNED_COUNT = "SELECT COUNT(EntityIDs) AS N FROM Orion.PolicyEngine.AssignedPolicy WHERE PolicyID = @p AND EntityName = 'Orion.Nodes'"
+EVAL_NODE = "SELECT NodeID, Caption, MachineType, ObjectSubType, Uri FROM Orion.Nodes WHERE NodeID = @id"
+EVAL_LAST_UPDATE = "SELECT MAX(ar.LastUpdate) AS LastUpdate FROM Orion.PolicyEngine.AssignedRule ar JOIN Orion.PolicyEngine.Rule r ON r.RuleID = ar.RuleID WHERE r.PolicyID = @p AND ar.EntityIDs = @n"
+EVAL_RULES = "SELECT TOP 5000 ar.StatusName, ar.DetailsUrl, ar.LastUpdate, r.RuleID, r.DisplayId, r.Name, r.Enabled, r.ConditionYAML FROM Orion.PolicyEngine.AssignedRule ar JOIN Orion.PolicyEngine.Rule r ON r.RuleID = ar.RuleID WHERE r.PolicyID = @p AND ar.EntityIDs = @n"
+EVAL_ERRORS = "SELECT TOP 20 e.ErrorTypeTitle, COUNT(e.RuleID) AS N FROM Orion.PolicyEngine.AssignedRuleError e JOIN Orion.PolicyEngine.Rule r ON r.RuleID = e.RuleID WHERE r.PolicyID = @p AND e.EntityIDs = @n GROUP BY e.ErrorTypeTitle"
+EVAL_POLLING_ERRORS = "SELECT TOP 10 Type, Message FROM Orion.SCM.Results.NodesPollingErrors WHERE NodeID = @id"
+EVAL_AGENT_NODES = "SELECT NodeID, Caption, MachineType, ObjectSubType FROM Orion.Nodes WHERE ObjectSubType = 'Agent'"
+# Orion.SCM.Results.NodesPollingErrors.Type values as observed on 2026.4.1; any other
+# type is printed as its number.
+SCM_POLLING_ERROR_LABELS = {2: "agent missing", 4: "SCM plugin issue"}
+SCM_RULE_KIND_LABELS = (("registry", "registry checks"),
+                        ("attestation", "manual-review attestations"),
+                        ("other", "other rules"))
+EVAL_CSV_HEADER = ("NodeID", "Node", "RuleID", "DisplayId", "Rule", "Kind", "Status", "Enabled",
+                   "DetailsUrl")
+# A field a spreadsheet would run as a formula gets a leading ' (formula injection guard).
+_CSV_FORMULA_STARTS = ("=", "+", "-", "@", "\t", "\r")
+_SCM_ATTESTATION_EXPRESSION = re.compile(
+    r"^[ \t]*expression:[ \t]*([\"'])[^\r\n]*" + re.escape(SCM_ATTESTATION_MARKER)
+    + r"\1[ \t]*\r?$", re.MULTILINE)
+_SWIS_TIME = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})"
+                        r"(?:\.([0-9]*))?Z?$")
+
+
+def normalize_swis_time(value):
+    """One SWIS DateTime as YYYY-MM-DDTHH:MM:SS.fff, or None for null.
+
+    The server returns one instant as 2026-12-07T04:10:59.2959679Z in one query and as
+    2026-12-07T04:10:59.2959679 or ...59.2950000 in another, so a trailing Z is dropped
+    and the fraction is truncated or zero-padded to exactly three digits; the results
+    then compare as ordinal strings. Text of any other shape comes back trimmed and
+    otherwise unchanged. The PowerShell edition normalizes the same way."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    m = _SWIS_TIME.match(text)
+    if not m:
+        return text
+    return f"{m.group(1)}.{((m.group(2) or '') + '000')[:3]}"
+
+
+def scm_rule_kind(condition_yaml):
+    """'attestation', 'registry' or 'other' for one rule's stored ConditionYAML, decided
+    in that order (the PowerShell edition applies the same rule in the same order).
+
+    An attestation is the !matches condition this tool generates, whose expression line
+    holds one quoted value ending in SCM_ATTESTATION_MARKER: the generated file writes
+    it as "V-1 reviewed: True" and the server stores it re-serialized as
+    'V-1 reviewed: True' (verified on 2026.4.1), and both match. A
+    --scm-probe-template policy replaces only the source block, so it is classified the
+    same way; it is tested first because that source can itself be !scm.registry, and
+    such a rule is still an attestation. A registry check is any other condition that
+    reads an !scm.registry source. Anything else, such as a hand-made or built-in rule,
+    is 'other'."""
+    text = str(condition_yaml or "")
+    if "!matches" in text and _SCM_ATTESTATION_EXPRESSION.search(text):
+        return "attestation"
+    if "!scm.registry" in text:
+        return "registry"
+    return "other"
+
+
+def scm_status_key(status_name):
+    """The key one rule row's status counts under: its trimmed StatusName in lower case,
+    so passed, failed and unknown match in any case and any other status names that
+    differ only in case count together. A row without a status counts as unknown."""
+    return str(status_name or "").strip().lower() or "unknown"
+
+
+def _shown(value, missing="(none)"):
+    """A node field as the console shows it: ``missing`` for a null or empty value, so
+    a node without a MachineType or ObjectSubType reads the same in both editions. The
+    raw value is kept for every decision."""
+    return missing if value is None or value == "" else str(value)
+
+
+def _int_or_none(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def evaluate_options(args):
+    """Check the evaluate arguments before anything connects.
+
+    Returns (policy id, policy name, node ids, wait): exactly one of --policy-id and
+    --policy-name, a PolicyID above 0, each NodeID above 0 with duplicates dropped in
+    order and at most EVALUATE_MAX_NODES of them, and 0 <= --wait <= EVALUATE_MAX_WAIT.
+    Anything else is a ValueError carrying the message main prints after "error: "."""
+    policy_id = getattr(args, "policy_id", None)
+    policy_name = getattr(args, "policy_name", None) or None
+    if (policy_id is None) == (policy_name is None):
+        raise ValueError("give exactly one of --policy-id or --policy-name")
+    if policy_id is not None and policy_id <= 0:
+        raise ValueError(f"--policy-id must be above 0 (got {policy_id})")
+    node_ids = []
+    for node_id in getattr(args, "node_id", None) or []:
+        if node_id <= 0:
+            raise ValueError(f"--node-id must be above 0 (got {node_id})")
+        if node_id not in node_ids:
+            node_ids.append(node_id)
+    if len(node_ids) > EVALUATE_MAX_NODES:
+        raise ValueError(f"at most {EVALUATE_MAX_NODES} --node-id values per run "
+                         f"(got {len(node_ids)})")
+    wait = getattr(args, "wait", None)
+    wait = EVALUATE_DEFAULT_WAIT if wait is None else wait
+    if not 0 <= wait <= EVALUATE_MAX_WAIT:
+        raise ValueError(f"--wait must be from 0 to {EVALUATE_MAX_WAIT} seconds (got {wait})")
+    return policy_id, policy_name, node_ids, wait
+
+
+def similar_policy_names(swis, name):
+    """For a --policy-name that matched nothing: the policies whose names start with it
+    (typically the same name with its version suffix), as text to append."""
+    try:
+        rows = swis.query(EVAL_POLICY_LIKE, {"p": like_prefix(name)}) or []
+    except (SwisError, ValueError, TypeError):
+        return ""
+    found = [r for r in rows if str(_row_value(r, "Name") or "").startswith(name)]
+    log_event("scm", f"no SCM policy named \"{name}\"; names starting with it: "
+                     + (", ".join(str(_row_value(r, "Name")) for r in found) or "none"))
+    if not found:
+        return ""
+    return "; policies whose names start with it: " + ", ".join(
+        f"\"{_row_value(r, 'Name')}\" (PolicyID {_row_value(r, 'PolicyID')})" for r in found)
+
+
+def resolve_scm_policy(swis, policy_id=None, policy_name=None):
+    """The policy evaluate works on, by PolicyID or by exact name, as {id, name, plugin,
+    builtin}. SwisError when there is none, or when several policies carry the name."""
+    if policy_id is not None:
+        rows = swis.query(EVAL_POLICY_BY_ID, {"id": policy_id}) or []
+        if not rows:
+            raise SwisError(f"no SCM policy with PolicyID {policy_id}")
+    else:
+        rows = swis.query(EVAL_POLICY_BY_NAME, {"n": policy_name}) or []
+        if not rows:
+            raise SwisError(f"no SCM policy named \"{policy_name}\""
+                            + similar_policy_names(swis, policy_name))
+        if len(rows) > 1:
+            ids = ", ".join(str(_row_value(r, "PolicyID")) for r in rows)
+            raise SwisError(f"{len(rows)} SCM policies are named \"{policy_name}\" (PolicyID "
+                            f"{ids}); pass --policy-id")
+    row = rows[0]
+    return {"id": _row_value(row, "PolicyID"), "name": str(_row_value(row, "Name") or ""),
+            "plugin": _row_value(row, "PluginName"), "builtin": bool(_row_value(row, "BuiltIn"))}
+
+
+def scm_assigned_nodes(swis, policy_id):
+    """({NodeID: assignment row}, capped) for the nodes the policy is assigned to, in the
+    order the server lists them. SCM keeps the NodeID as a string in EntityIDs.
+
+    EVAL_ASSIGNED reads at most EVALUATE_ASSIGNED_TOP rows, so ``capped`` is True when it
+    came back full (rows are counted, not distinct nodes): the policy may then be
+    assigned to nodes the list leaves out, and the list alone cannot say that a node is
+    unassigned."""
+    rows = swis.query(EVAL_ASSIGNED, {"p": policy_id}) or []
+    out = {}
+    for row in rows:
+        raw = str(_row_value(row, "EntityIDs") or "").strip()
+        if not re.fullmatch(r"[0-9]+", raw):
+            log_event("scm", f"PolicyID {policy_id}: assignment EntityIDs {raw!r} is not a "
+                             "NodeID; skipped", "warn")
+            continue
+        out.setdefault(int(raw), row)
+    return out, len(rows) >= EVALUATE_ASSIGNED_TOP
+
+
+def scm_assigned_one(swis, policy_id, node_id):
+    """Whether the policy is assigned to one node, read on its own (EVAL_ASSIGNED_ONE).
+    Used only when the assignment list came back full, so a --node-id outside it is
+    never called unassigned and assigned a second time."""
+    rows = swis.query(EVAL_ASSIGNED_ONE, {"p": policy_id, "n": str(node_id)})
+    found = isinstance(rows, list) and any(isinstance(r, dict) for r in rows)
+    log_event("scm", f"PolicyID {policy_id}: node {node_id} is outside the first "
+                     f"{EVALUATE_ASSIGNED_TOP} assignment rows; assigned on its own read: "
+                     f"{found}")
+    return found
+
+
+def scm_assigned_count(swis, policy_id):
+    """How many nodes the policy is assigned to (EVAL_ASSIGNED_COUNT), or None when no
+    count comes back."""
+    rows = swis.query(EVAL_ASSIGNED_COUNT, {"p": policy_id})
+    if not isinstance(rows, list) or not rows:
+        return None
+    return _int_or_none(_row_value(rows[0], "N"))
+
+
+def _node_label(node):
+    return f"node {node['id']} {node['caption']}"
+
+
+def scm_eval_node(swis, node_id, assigned):
+    """One target node's identity, or SwisError for a NodeID the server does not have.
+    An empty or null Caption reads "(no caption)" wherever the node is named, the CSV
+    included; MachineType and ObjectSubType stay raw (_shown renders them)."""
+    rows = swis.query(EVAL_NODE, {"id": node_id}) or []
+    if not rows or not isinstance(rows[0], dict):
+        raise SwisError(f"no node with NodeID {node_id}")
+    row = rows[0]
+    return {"id": node_id, "caption": _shown(_row_value(row, "Caption"), "(no caption)"),
+            "machine_type": _row_value(row, "MachineType"),
+            "subtype": _row_value(row, "ObjectSubType"), "uri": _row_value(row, "Uri"),
+            "assigned": node_id in assigned, "baseline": None, "finished": None}
+
+
+def scm_last_update(swis, policy_id, node_id):
+    """The normalized MAX(AssignedRule.LastUpdate) of one node's rules in the policy, or
+    None. MAX over no rows comes back as one row holding null or as no row at all; both
+    mean the node has no evaluation yet."""
+    rows = swis.query(EVAL_LAST_UPDATE, {"p": policy_id, "n": str(node_id)})
+    if not isinstance(rows, list) or not rows:
+        return None
+    return normalize_swis_time(_row_value(rows[0], "LastUpdate"))
+
+
+def wait_for_scm_evaluation(swis, policy_id, nodes, wait, log=print, sleep=None, clock=None,
+                            interval=EVALUATE_INTERVAL):
+    """Check every ``interval`` seconds, for at most ``wait`` seconds, whether each node's
+    evaluation has finished; returns the nodes that had not when the time ran out.
+
+    Verified on 2026.4.1: after PollNowAndEvaluate on an already-evaluated assignment,
+    every rule kept its status and AssignedRule.LastUpdate advanced for all rules of
+    that node at once, about three minutes later; a new assignment shows every rule
+    Unknown until its first evaluation. So a node is finished when its MAX(LastUpdate)
+    is set and either there was no baseline or it is later than the baseline. A sleep
+    never runs past the deadline, and the elapsed time is printed in whole seconds,
+    truncated as the PowerShell edition's [Math]::Floor does, so it never shows more
+    than ``wait``. ``sleep`` and ``clock`` default to time.sleep and time.monotonic;
+    tests pass their own so the loop runs instantly."""
+    sleep = sleep or time.sleep
+    clock = clock or time.monotonic
+    _say(log, "scm", f"waiting up to {wait} s for the evaluation (checked every {interval} s)")
+    start = clock()
+    pending = list(nodes)
+    while pending:
+        left = start + wait - clock()
+        if left <= 0:
+            break
+        sleep(min(interval, left))
+        for node in list(pending):
+            current = scm_last_update(swis, policy_id, node["id"])
+            if current is not None and (node["baseline"] is None or current > node["baseline"]):
+                node["finished"] = current
+                pending.remove(node)
+                log_event("scm", f"{_node_label(node)}: evaluated (LastUpdate {current}, "
+                                 f"baseline {node['baseline'] or 'none'})")
+        _say(log, "scm", f"  {len(nodes) - len(pending)}/{len(nodes)} node(s) evaluated "
+                         f"({int(clock() - start)} s)")
+    return pending
+
+
+def scm_node_results(swis, policy_id, node):
+    """Fresh reads for one node: its rule rows, its rule evaluation error counts by
+    title, and its SCM polling errors, within the security boundary above."""
+    params = {"p": policy_id, "n": str(node["id"])}
+    rules = [r for r in swis.query(EVAL_RULES, params) or [] if isinstance(r, dict)]
+    errors = [r for r in swis.query(EVAL_ERRORS, params) or [] if isinstance(r, dict)]
+    polling = [r for r in swis.query(EVAL_POLLING_ERRORS, {"id": node["id"]}) or []
+               if isinstance(r, dict)]
+    return rules, errors, polling
+
+
+def scm_result_lines(node, rules, errors=(), polling=()):
+    """The console lines for one node's results, its counts by status (keyed by
+    scm_status_key), and its counts by rule kind ({kind: {rules, passed, failed,
+    unknown}}). Passed, failed and unknown match in any case. Every other status counts
+    under the server's own trimmed name, names that differ only in case together, shown
+    as first seen with the rules taken by RuleID; those names follow "unknown" in the
+    first line, ordered by their lower-case form, ordinal (the PowerShell edition shows
+    them the same way). A kind line is left out when no rule is of that kind, and the
+    error lines when there are none."""
+    statuses = {"passed": 0, "failed": 0, "unknown": 0}
+    names = {}
+    kinds = {kind: {"rules": 0, "passed": 0, "failed": 0, "unknown": 0}
+             for kind, _label in SCM_RULE_KIND_LABELS}
+    latest = None
+    for row in sorted(rules, key=_rule_order):
+        status = scm_status_key(_row_value(row, "StatusName"))
+        if status not in statuses:
+            names[status] = str(_row_value(row, "StatusName")).strip()
+        statuses[status] = statuses.get(status, 0) + 1
+        kind = kinds[scm_rule_kind(_row_value(row, "ConditionYAML"))]
+        kind["rules"] += 1
+        if status in kind:
+            kind[status] += 1
+        stamp = normalize_swis_time(_row_value(row, "LastUpdate"))
+        if stamp and (latest is None or stamp > latest):
+            latest = stamp
+    others = "".join(f", {statuses[s]} {names[s]}" for s in sorted(names))
+    lines = [f"{_node_label(node)}: {statuses['passed']} passed, {statuses['failed']} failed, "
+             f"{statuses['unknown']} unknown{others} of {len(rules)} rule(s), evaluated "
+             f"{latest.replace('T', ' ') if latest else 'never'} (server time)"]
+    for kind, label in SCM_RULE_KIND_LABELS:
+        counts = kinds[kind]
+        if counts["rules"]:
+            lines.append(f"  {label}: {counts['passed']} passed, {counts['failed']} failed, "
+                         f"{counts['unknown']} unknown")
+    titled = [(str(_row_value(e, "ErrorTypeTitle") or "(no title)"),
+               _int_or_none(_row_value(e, "N")) or 0) for e in errors]
+    if sum(n for _t, n in titled):
+        lines.append(f"  rule evaluation errors: {sum(n for _t, n in titled)} ("
+                     + "; ".join(f"{title} x{n}" for title, n in titled) + ")")
+    for row in polling:
+        error_type = _row_value(row, "Type")
+        label = SCM_POLLING_ERROR_LABELS.get(_int_or_none(error_type))
+        message = _row_value(row, "Message")
+        lines.append(f"  SCM polling error on this node: type {_shown(error_type)}"
+                     + (f" ({label})" if label else "") + (f": {message}" if message else ""))
+    return lines, statuses, kinds
+
+
+def csv_field(value):
+    """One --csv field: always in double quotes with an inner double quote doubled, and
+    a leading ' in front of a value a spreadsheet would run as a formula."""
+    if value is None:
+        text = ""
+    elif isinstance(value, bool):
+        text = "True" if value else "False"
+    else:
+        text = str(value)
+    if text.startswith(_CSV_FORMULA_STARTS):
+        text = "'" + text
+    return '"' + text.replace('"', '""') + '"'
+
+
+def _rule_order(row):
+    rule_id = _int_or_none(_row_value(row, "RuleID"))
+    return (rule_id is None, rule_id or 0, str(_row_value(row, "RuleID")))
+
+
+def evaluation_csv(results):
+    """The --csv text: the header, then one row per node and rule, nodes in target order
+    and rules by RuleID, every line ending in CRLF. ``results`` is [(node, rule rows)].
+    Both editions produce the same bytes for the same rows."""
+    lines = [",".join(csv_field(h) for h in EVAL_CSV_HEADER)]
+    for node, rules in results:
+        for row in sorted(rules, key=_rule_order):
+            lines.append(",".join(csv_field(v) for v in (
+                node["id"], node["caption"], _row_value(row, "RuleID"),
+                _row_value(row, "DisplayId"), _row_value(row, "Name"),
+                scm_rule_kind(_row_value(row, "ConditionYAML")), _row_value(row, "StatusName"),
+                _row_value(row, "Enabled"), _row_value(row, "DetailsUrl"))))
+    return "".join(line + "\r\n" for line in lines)
+
+
+def evaluate_scm_policy(swis, policy_id=None, policy_name=None, node_ids=(), no_poll=False,
+                        wait=EVALUATE_DEFAULT_WAIT, dry_run=False, csv_path=None, log=print,
+                        sleep=None, clock=None, interval=EVALUATE_INTERVAL):
+    """Assign an SCM policy to nodes, evaluate it now and report the results.
+
+    The targets are ``node_ids``, or the nodes the policy is already assigned to, as
+    many as the assignment list reads (EVALUATE_ASSIGNED_TOP); when the policy is
+    assigned to more, a warning says how many before the first node is looked up. A
+    ``node_ids`` node outside a full assignment list is checked on its own
+    (scm_assigned_one), so it is never assigned twice and --no-poll never skips it.
+    Every read that can refuse the run (the policy, the assignments, each node) happens
+    before the first AssignToEntity, so an unknown NodeID changes nothing. ``no_poll``
+    only reads the current results; ``dry_run`` stops after the plan; ``wait`` 0 starts
+    the evaluation without waiting for it. Returns {policy, nodes, unfinished, results}:
+    ``unfinished`` lists the nodes whose evaluation had not finished by the deadline."""
+    policy = resolve_scm_policy(swis, policy_id, policy_name)
+    pid = policy["id"]
+    assigned, capped = scm_assigned_nodes(swis, pid)
+    log_event("scm", f"evaluate: SCM policy \"{policy['name']}\" (PolicyID {pid}, plugin "
+                     f"{policy['plugin']}, built in {policy['builtin']}), assigned to "
+                     f"{len(assigned)} node(s)"
+                     + (f" in the first {EVALUATE_ASSIGNED_TOP} rows the server listed"
+                        if capped else "")
+                     + f"; --node-id {list(node_ids) or 'not given'}, no-poll {bool(no_poll)}, "
+                       f"wait {wait} s, dry run {bool(dry_run)}")
+    if capped and not node_ids:
+        count = scm_assigned_count(swis, pid)
+        if count is None or count > EVALUATE_ASSIGNED_TOP:
+            how_many = f"more than {EVALUATE_ASSIGNED_TOP}" if count is None else count
+            _say(log, "scm", f"warning: PolicyID {pid} is assigned to {how_many} nodes; evaluate "
+                             f"works on at most {EVALUATE_ASSIGNED_TOP} per run, so it takes the "
+                             f"first {EVALUATE_ASSIGNED_TOP} the server lists. Pass --node-id to "
+                             "choose them.", "warn")
+    targets = list(node_ids) or list(assigned)
+    if not targets:
+        raise SwisError(f"PolicyID {pid} is assigned to no node; pass --node-id <NodeID> (find "
+                        f"agent nodes with: {EVAL_AGENT_NODES})")
+    nodes = []
+    for node_id in targets:
+        node = scm_eval_node(swis, node_id, assigned)
+        if capped and not node["assigned"]:
+            node["assigned"] = scm_assigned_one(swis, pid, node_id)
+        # A null or empty ObjectSubType is not "Agent" either, so it warns too.
+        if node["subtype"] != "Agent":
+            _say(log, "scm", f"warning: {_node_label(node)} is polled over "
+                             f"{_shown(node['subtype'])}, not by an agent; on the server this "
+                             "tool was checked against, SCM left such nodes Unknown with the "
+                             "polling error \"Agent missing\"", "warn")
+        if no_poll and not node["assigned"]:
+            _say(log, "scm", f"{_node_label(node)}: not assigned to this policy; nothing to read")
+            continue
+        nodes.append(node)
+    if not nodes:
+        raise SwisError(f"none of the target nodes is assigned to PolicyID {pid}; nothing to "
+                        "read (without --no-poll, evaluate assigns them)")
+    head = "reading the current results of" if no_poll else "evaluating"
+    _say(log, "scm", f"{head} SCM policy \"{policy['name']}\" (PolicyID {pid}) on "
+                     f"{len(nodes)} node(s)")
+    for node in nodes:
+        state = "" if no_poll else (": already assigned" if node["assigned"]
+                                    else ": will be assigned")
+        _say(log, "scm", f"  {_node_label(node)} ({_shown(node['machine_type'])}, "
+                         f"{_shown(node['subtype'])}){state}")
+    if dry_run:
+        _say(log, "scm", "dry run: nothing was assigned or evaluated")
+        return {"policy": policy, "nodes": nodes, "unfinished": [], "results": []}
+
+    unfinished = []
+    if not no_poll:
+        for node in nodes:
+            if not node["assigned"]:
+                # Verified on 2026.4.1: null is accepted for the data argument.
+                swis.invoke("Orion.PolicyEngine.Policy", "AssignToEntity", pid, node["uri"], None)
+                node["assigned"] = True
+                _say(log, "scm", f"assigned PolicyID {pid} to {_node_label(node)}")
+        for node in nodes:
+            node["baseline"] = scm_last_update(swis, pid, node["id"])
+            log_event("scm", f"{_node_label(node)}: baseline MAX(LastUpdate) "
+                             f"{node['baseline'] or 'none'}")
+            swis.invoke("Orion.PolicyEngine.Policy", "PollNowAndEvaluate", pid, node["uri"])
+            _say(log, "scm", f"started the evaluation on {_node_label(node)}")
+        if wait:
+            unfinished = wait_for_scm_evaluation(swis, pid, nodes, wait, log, sleep, clock,
+                                                 interval)
+        else:
+            _say(log, "scm", "not waiting (--wait 0): the results below are from the previous "
+                             "evaluation, if any")
+
+    results = []
+    totals = {"passed": 0, "failed": 0, "unknown": 0}
+    attestations_failed = False
+    disabled = set()
+    for node in nodes:
+        rules, errors, polling = scm_node_results(swis, pid, node)
+        lines, statuses, kinds = scm_result_lines(node, rules, errors, polling)
+        for line in lines:
+            _say(log, "scm", line)
+        for key in totals:
+            totals[key] += statuses.get(key, 0)
+        attestations_failed = attestations_failed or kinds["attestation"]["failed"] > 0
+        disabled.update(_row_value(r, "RuleID") for r in rules
+                        if _row_value(r, "Enabled") is False)
+        results.append((node, rules))
+    _say(log, "scm", f"SCM policy \"{policy['name']}\": {len(nodes)} node(s); "
+                     f"{totals['passed']} passed, {totals['failed']} failed, "
+                     f"{totals['unknown']} unknown"
+                     + (f"; {len(disabled)} rule(s) disabled in the policy" if disabled else ""))
+    if attestations_failed:
+        _say(log, "scm", "note: manual-review attestations fail until an engineer reviews each "
+                         "rule and disables or replaces it; see README \"Why un-reviewed SCM "
+                         "rules show Failed\"")
+    if csv_path:
+        write_text_file(csv_path, evaluation_csv(results), newline="")
+        _say(log, "file", f"wrote {csv_path}: {sum(len(r) for _n, r in results)} rule result(s)")
+    return {"policy": policy, "nodes": nodes, "unfinished": unfinished, "results": results}
+
+
+def cmd_evaluate(args, sleep=None, clock=None, interval=EVALUATE_INTERVAL):
+    """SCM: assign an imported policy to nodes, evaluate it now and report passed,
+    failed and unknown rules per node (2.4.0). The arguments are checked before the
+    connection is made. A deadline that passes with unfinished nodes still prints the
+    results, then exits with an error; failed rules are a compliance result, not one."""
+    policy_id, policy_name, node_ids, wait = evaluate_options(args)
+    swis = logged(connect(args))
+    result = evaluate_scm_policy(swis, policy_id, policy_name, node_ids,
+                                 no_poll=bool(getattr(args, "no_poll", False)), wait=wait,
+                                 dry_run=bool(getattr(args, "dry_run", False)),
+                                 csv_path=getattr(args, "csv", None), log=print, sleep=sleep,
+                                 clock=clock, interval=interval)
+    unfinished = result["unfinished"]
+    if unfinished:
+        sys.exit(f"error: the evaluation did not finish on {len(unfinished)} node(s) within "
+                 f"{wait} s ({', '.join(str(n['id']) for n in unfinished)}); their results above "
+                 "are from the previous evaluation, if any. Run evaluate again later with "
+                 "--no-poll to read them.")
+    return result
+
+
 def add_source_args(p):
     p.add_argument("path", help="STIG zip, extracted directory, a single *-xccdf.xml file, "
                                 "or an SCM policy .yaml / .scm-policy.yaml")
@@ -5180,12 +5899,14 @@ def add_source_args(p):
     p.add_argument("--config-type", default="Any",
                    help="config type the rules scan: Any, Running, Startup, ...")
     p.add_argument("--mode", choices=("manual", "heuristic", "blocks"), default="manual",
-                   help="manual: sentinel patterns, every rule flags for review (default). "
-                        "heuristic: seed one draft pattern from the STIG check text. "
-                        "For a Windows SCM policy, heuristic drafts a registry check where "
-                        "the check text states one exact HKLM REG_DWORD value. "
-                        "blocks: the check text's configuration example blocks become an "
-                        "Advanced Config Search (every block must be found, AND).")
+                   help="manual (default): NCM rules carry a sentinel pattern and flag for "
+                        "review; SCM rules are manual-review attestations. heuristic: seed "
+                        "one draft pattern from the STIG check text; for a Windows SCM "
+                        "policy, a registry check where the check text states one exact HKLM "
+                        "REG_DWORD value and no \"not applicable\" condition. blocks: the "
+                        "check text's configuration example blocks become an Advanced Config "
+                        "Search (every block must be found, AND); an SCM policy is generated "
+                        "as in manual.")
     p.add_argument("--pattern-drafts", metavar="FILE",
                    help="JSON file of patterns per rule id (written by a reviewer or an "
                         "automated task; see --write-pattern-drafts) that override the mode "
@@ -5321,6 +6042,30 @@ MAX_BATCH_FILES = 10
 BTN_GREEN, BTN_YELLOW, BTN_RED = "#c6efce", "#ffeb9c", "#ffc7ce"
 
 
+# The GUI's Rule mode entries (2.4.0: the mode reaches SCM too, so the control is no
+# longer labelled "NCM rule patterns"). The first word is the --mode value.
+RULE_MODE_CHOICES = ("manual - every rule flags for review (recommended)",
+                     "heuristic - NCM: draft patterns; Windows SCM: registry checks",
+                     "blocks - NCM: Advanced Config Search; SCM: as manual")
+
+
+def gui_rule_mode(label):
+    """The --mode a Rule mode entry names: its first word, or manual for anything else."""
+    mode = (label or "").split(" ", 1)[0].strip()
+    return mode if mode in ("manual", "heuristic", "blocks") else "manual"
+
+
+def gui_scope_notice(scope, note):
+    """The summary lines the GUI shows for an NCM scope that reaches every node of a
+    vendor although a platform was detected (classic Cisco IOS), else []: the route note,
+    which carries the same advice the CLI prints, and where to narrow it in the window,
+    since the GUI has no --machine-type box."""
+    if not scope_is_vendor_only(scope) or not scope.get("platform"):
+        return []
+    return [note, "In this window, type a narrower scope into the NCM node scope box, for "
+                  f"example {node_where_for(scope['vendor'], 'Cisco 19%')}."]
+
+
 def file_module(path):
     """NCM or SCM for one file — the module a batch locks to."""
     if scm_inputs(path) is not None:   # refuses a JSON collection profile up front
@@ -5442,12 +6187,10 @@ class App:
         ttk.Label(opts, text="NCM node scope").grid(row=1, column=0, sticky="w", **pad)
         self.node_where = tk.StringVar(value="(auto — from the detected vendor)")
         ttk.Entry(opts, textvariable=self.node_where).grid(row=1, column=1, sticky="ew", **pad)
-        ttk.Label(opts, text="NCM rule patterns").grid(row=2, column=0, sticky="w", **pad)
+        ttk.Label(opts, text="Rule mode").grid(row=2, column=0, sticky="w", **pad)
         self.mode = tk.StringVar(value="manual")
-        box = ttk.Combobox(opts, textvariable=self.mode, state="readonly", width=52,
-                           values=("manual — every rule flags for review (recommended)",
-                                   "heuristic — draft patterns from the STIG check text",
-                                   "blocks — Advanced Config Search from the check examples"))
+        box = ttk.Combobox(opts, textvariable=self.mode, state="readonly", width=62,
+                           values=RULE_MODE_CHOICES)
         box.current(0)
         box.grid(row=2, column=1, sticky="w", **pad)
         self.import_disabled = tk.BooleanVar(value=False)
@@ -5745,6 +6488,13 @@ class App:
         kind, info, note = resolve_route("network" if target == "server" else target,
                                          benchmarks, source_name, self.node_where.get().strip())
         self._log(note)
+        # A vendor-only scope reaches every node of the vendor; the summary pane shows it,
+        # since an operator who never opens the detailed log would not see the advice.
+        notice = gui_scope_notice(info, note)
+        for line in notice:
+            self._summary_line(f"[NCM] {source_name}: {line}", "warn")
+        if notice:
+            self._show_issue()
         return info
 
     def _on_batch(self, offline):
@@ -5808,31 +6558,41 @@ class App:
             self._summary_line(f"{prefix} {scm_import_summary(entries)[-1]}", "success")
             return True
         suffix = validate_suffix(self.suffix.get().strip())
+        # 2.4.0: the Rule mode reaches SCM as it does on the command line, so heuristic
+        # drafts the Windows registry checks here too instead of silently writing
+        # attestations only.
+        mode = gui_rule_mode(self.mode.get())
         benchmarks = load_benchmarks(path)
         kind, os_info = detect_target(benchmarks, os.path.basename(path))
-        family = os_family(os_info if kind == "server" else UNKNOWN_SERVER_OS)
+        os_info = os_info if kind == "server" else UNKNOWN_SERVER_OS
+        family = os_family(os_info)
         log_scm_probe_plan(family, log=self._log)
         if not offline:
             scm_collision_check(swis, benchmarks, suffix, log=self._log)
-        entries = []
+        entries, imported = [], []
         for b in benchmarks:
+            yaml_text = xccdf_to_scm_yaml(b, suffix, family, None, mode)
+            n_rules, n_checks = len(b["rules"]), len(scm_registry_checks(b, family, mode))
             if offline:
                 out = os.path.join(folder, scm_policy_filename(b, suffix=suffix))
-                write_text_file(out, xccdf_to_scm_yaml(b, suffix, family))
-                entries.append((scm_policy_name(b, suffix), None, len(b["rules"])))
+                write_text_file(out, yaml_text)
+                entries.append((scm_policy_name(b, suffix), None, n_rules, n_checks))
                 self._summary_line(f"SUCCESS {prefix} wrote {os.path.basename(out)} — "
                                    f"SCM policy \"{scm_policy_name(b, suffix)}\", "
-                                   f"{len(b['rules'])} rules defined", "success")
+                                   f"{scm_rule_split(n_rules, n_checks)} defined", "success")
             else:
-                policy_id, name = import_scm_policy(swis, xccdf_to_scm_yaml(b, suffix, family),
-                                                    log=self._log)
-                entries.append((name, policy_id, len(b["rules"])))
+                policy_id, name = import_scm_policy(swis, yaml_text, log=self._log)
+                entries.append((name, policy_id, n_rules, n_checks))
+                imported.append((b, policy_id))
                 self._summary_line(f"SUCCESS {prefix} \"{name}\" "
-                                   f"(PolicyID {policy_id}) — {len(b['rules'])} "
-                                   "manual-review rules defined", "success")
+                                   f"(PolicyID {policy_id}) — "
+                                   f"{scm_rule_split(n_rules, n_checks)} defined", "success")
         totals = scm_import_summary(entries, "written" if offline else "imported")[-1]
         self._summary_line(f"{prefix} {totals}", "success")
         log_event("scm", totals)
+        if imported:
+            for line in scm_assign_advice(os_info, imported):
+                self._log(line)
         if family == "linux":
             self._summary_line(f"{prefix} Linux: the SCM probe is Unverified on Linux nodes; "
                                "see README 'Testing Linux STIGs in SCM'", "warn")
@@ -5846,9 +6606,7 @@ class App:
         if warning:
             self._summary_line(f"{prefix} {warning}", "warn")
             self._show_issue()
-        mode = self.mode.get().split(" ", 1)[0].strip() or "manual"
-        if mode not in ("manual", "heuristic", "blocks"):
-            mode = "manual"
+        mode = gui_rule_mode(self.mode.get())
         enabled = not self.import_disabled.get()
         reports = build_reports(benchmarks, node_where=scope["where"], mode=mode,
                                 source_path=os.path.basename(path), enabled=enabled,
@@ -5969,11 +6727,12 @@ def build_parser():
                            ".scm-policy.yaml)")
         add_source_args(b)
         b.add_argument("-o", "--output", help="output file, for a source that converts to one "
-                                              "NCM report or SCM policy (ignored, with a "
-                                              "warning, when there are several)")
+                                              "NCM report or SCM policy, or an existing folder "
+                                              "to write every converted file into")
         add_log_args(b)
 
-    imp = sub.add_parser("import", help="import into NCM via SWIS and start caching")
+    imp = sub.add_parser("import", help="import into NCM (policy report, policies and rules; "
+                                        "starts caching) or SCM (a compliance policy) via SWIS")
     add_source_args(imp)
     add_connection_args(imp)
     imp.add_argument("--no-cache", action="store_true",
@@ -6027,6 +6786,30 @@ def build_parser():
                     help=f"version suffix the names and ids were generated with "
                          f"(default {DEFAULT_SUFFIX})")
     add_log_args(au)
+
+    ev = sub.add_parser("evaluate", help="SCM: assign an imported policy to nodes, evaluate it "
+                                         "now and report passed, failed and unknown rules per "
+                                         "node")
+    add_connection_args(ev)
+    ev.add_argument("--policy-id", type=int, metavar="N",
+                    help="PolicyID of the SCM policy (the import prints it); give this or "
+                         "--policy-name")
+    ev.add_argument("--policy-name", metavar="NAME",
+                    help="exact name of the SCM policy, version suffix included")
+    ev.add_argument("--node-id", type=int, action="append", metavar="N",
+                    help=f"NodeID to assign and evaluate; repeat it for several (at most "
+                         f"{EVALUATE_MAX_NODES}). Default: the nodes the policy is already "
+                         f"assigned to, up to {EVALUATE_ASSIGNED_TOP}")
+    ev.add_argument("--no-poll", action="store_true",
+                    help="read the current results only: assigns nothing, starts nothing")
+    ev.add_argument("--wait", type=int, default=EVALUATE_DEFAULT_WAIT, metavar="SECONDS",
+                    help=f"how long to wait for the evaluation (default {EVALUATE_DEFAULT_WAIT}, "
+                         f"at most {EVALUATE_MAX_WAIT}); 0 starts it and does not wait")
+    ev.add_argument("--dry-run", action="store_true",
+                    help="show what would be assigned and evaluated; change nothing")
+    ev.add_argument("--csv", metavar="FILE",
+                    help="also write one row per node and rule (UTF-8, CRLF line ends)")
+    add_log_args(ev)
     return top
 
 
@@ -6091,7 +6874,7 @@ def main(argv=None):
     try:
         {"download": cmd_download, "parse": cmd_parse, "build": cmd_build,
          "convert": cmd_build, "import": cmd_import, "test": cmd_test,
-         "remove": cmd_remove, "audit": cmd_audit}[args.cmd](args)
+         "remove": cmd_remove, "audit": cmd_audit, "evaluate": cmd_evaluate}[args.cmd](args)
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else 1
         if isinstance(exc.code, str):

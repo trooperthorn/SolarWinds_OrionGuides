@@ -233,7 +233,22 @@ class FakeSwis:
       nodes: (Vendor, MachineType) rows of Orion.Nodes for the scope preflight
       explicit_scope_count: the count an explicit --node-where query returns, or an
                             exception to raise (NCM SQL that is not valid SWQL)
+
+    evaluate (2.4.0) reads these, keyed as the tool's queries bind them:
+      scm_nodes: NodeID -> (Caption, MachineType, ObjectSubType)
+      scm_assigned: PolicyID -> [NodeID as the string AssignedPolicy.EntityIDs holds];
+                    the TOP 100 list query returns the first 100 as the server does, the
+                    one-node and COUNT queries see them all
+      scm_count: PolicyID -> the COUNT query's N instead of the real count (NO_ROW for no
+                 row, None for a null N)
+      scm_rows: (PolicyID, NodeID string) -> AssignedRule/Rule join rows
+      scm_last: (PolicyID, NodeID string) -> the MAX(LastUpdate) each query returns in
+                turn, the last one repeating; NO_ROW stands for a query with no row
+      scm_errors: (PolicyID, NodeID string) -> AssignedRuleError title/count rows
+      scm_polling: NodeID -> NodesPollingErrors rows
     """
+
+    NO_ROW = object()
 
     def __init__(self, tree_has_policy_ids=True):
         self.reports = {}      # id -> {"Name", "policies": [ids], "ReportStatus": bool}
@@ -255,6 +270,54 @@ class FakeSwis:
                       ("Juniper", "Juniper SRX 340")]
         self.explicit_scope_count = 1
         self.scm_rule_ids = set()
+        self.scm_nodes = {}
+        self.scm_assigned = {}
+        self.scm_count = {}
+        self.scm_rows = {}
+        self.scm_last = {}
+        self.scm_errors = {}
+        self.scm_polling = {}
+
+    # -- helpers ------------------------------------------------------------
+    @staticmethod
+    def node_uri(node_id):
+        return f"swis://orion.example.com/Orion/Orion.Nodes/NodeID={node_id}"
+
+    def _evaluate_query(self, swql, p):
+        """The evaluate reads, matched on the tool's exact query text; None when the
+        query is not one of them."""
+        if swql in (tool.EVAL_POLICY_BY_ID, tool.EVAL_POLICY_BY_NAME):
+            key, value = ("PolicyID", p["id"]) if "@id" in swql else ("Name", p["n"])
+            return [{"PolicyID": r["PolicyID"], "Name": r["Name"],
+                     "PluginName": r.get("PluginName"), "BuiltIn": r.get("BuiltIn", False)}
+                    for r in self.scm if r[key] == value]
+        if swql == tool.EVAL_ASSIGNED:
+            # SELECT TOP 100: the server lists no more than 100 rows.
+            return [{"EntityIDs": n, "UnknownRulesCount": 0, "PassedRulesCount": 0,
+                     "FailedRulesCount": 0, "EvaluatedRulesCount": 0}
+                    for n in self.scm_assigned.get(p["p"], [])[:100]]
+        if swql == tool.EVAL_ASSIGNED_ONE:
+            return [{"EntityIDs": n} for n in self.scm_assigned.get(p["p"], [])
+                    if n == p["n"]][:1]
+        if swql == tool.EVAL_ASSIGNED_COUNT:
+            count = self.scm_count.get(p["p"], len(self.scm_assigned.get(p["p"], [])))
+            return [] if count is self.NO_ROW else [{"N": count}]
+        if swql == tool.EVAL_NODE:
+            node = self.scm_nodes.get(p["id"])
+            return [] if node is None else [{"NodeID": p["id"], "Caption": node[0],
+                                             "MachineType": node[1], "ObjectSubType": node[2],
+                                             "Uri": self.node_uri(p["id"])}]
+        if swql == tool.EVAL_LAST_UPDATE:
+            queue = self.scm_last.get((p["p"], p["n"]), [self.NO_ROW])
+            value = queue.pop(0) if len(queue) > 1 else queue[0]
+            return [] if value is self.NO_ROW else [{"LastUpdate": value}]
+        if swql == tool.EVAL_RULES:
+            return list(self.scm_rows.get((p["p"], p["n"]), []))
+        if swql == tool.EVAL_ERRORS:
+            return list(self.scm_errors.get((p["p"], p["n"]), []))
+        if swql == tool.EVAL_POLLING_ERRORS:
+            return list(self.scm_polling.get(p["id"], []))
+        return None
 
     # -- helpers ------------------------------------------------------------
     def add_report(self, name, policies, report_id=None):
@@ -297,6 +360,9 @@ class FakeSwis:
         ids = {_n(i) for i in p.get("ids", [])}
         if "IN @ids" in swql and self.in_ids_broken:
             return []
+        rows = self._evaluate_query(swql, p)
+        if rows is not None:
+            return rows
         if swql.startswith("SELECT COUNT(NodeID) AS N FROM Orion.Nodes WHERE "):
             if "@vendor" not in swql:
                 if isinstance(self.explicit_scope_count, Exception):
@@ -317,8 +383,10 @@ class FakeSwis:
                 names = [v["Name"] for v in self.reports.values()]
                 return [{"PolicyReportID": k, "Name": v["Name"]} for k, v in self.reports.items()
                         if prefix.match(v["Name"])]
-            names = ([v["PolicyName"] for v in self.policies.values()] if "Cirrus.Policies" in swql
-                     else [row["Name"] for row in self.scm])
+            if "Orion.PolicyEngine.Policy" in swql:
+                return [{"PolicyID": row["PolicyID"], "Name": row["Name"]} for row in self.scm
+                        if prefix.match(row["Name"])]
+            names = [v["PolicyName"] for v in self.policies.values()]
             return [{"Name": n} for n in names if prefix.match(n)]
         if swql == "SELECT PolicyID, Name FROM Cirrus.Policies WHERE Name = @n":
             return [{"PolicyID": k, "Name": v["PolicyName"]} for k, v in self.policies.items()
@@ -524,6 +592,13 @@ class FakeSwis:
                          "UniqueId": info["uniqueId"], "Rules": len(info["rules"])})
         return self.next_scm_id
 
+    def _AssignToEntity(self, policy_id, entity_uri, data):
+        self.scm_assigned.setdefault(policy_id, []).append(entity_uri.rsplit("=", 1)[1])
+        return None
+
+    def _PollNowAndEvaluate(self, policy_id, entity_uri):
+        return None
+
 
 def import_args(path, **overrides):
     values = dict(path=path, name=None, grouping="DISA STIG", target="auto", node_where="auto",
@@ -589,7 +664,7 @@ class HelpAndConsoleTests(unittest.TestCase):
         env = dict(os.environ, PYTHONIOENCODING="cp1252:strict")
         script = os.path.join(HERE, "disa_stig_tool.py")
         for cmd in ([], ["download"], ["parse"], ["build"], ["convert"], ["import"],
-                    ["test"], ["remove"]):
+                    ["test"], ["remove"], ["evaluate"]):
             result = subprocess.run([sys.executable, script, *cmd, "--help"], env=env,
                                     capture_output=True, timeout=120)
             self.assertEqual(result.returncode, 0, (cmd, result.stderr[-400:]))
@@ -1748,7 +1823,7 @@ class LoggingTests(TempDirTest):
         self.assertIn("run end: exit code 1;", lines[-1])
 
     def test_version_constant(self):
-        self.assertEqual(tool.TOOL_VERSION, "2.3.0")
+        self.assertEqual(tool.TOOL_VERSION, "2.4.0")
         with open(PS_TOOL, encoding="ascii") as fh:
             self.assertIn(f"$script:ToolVersion = '{tool.TOOL_VERSION}'", fh.read())
 
@@ -2202,6 +2277,19 @@ class SuffixTests(TempDirTest):
             self.run_cmd(tool.cmd_test, FakeSwis(), import_args(self.router_zip(), suffix="4",
                                                                  config_file=config, config_id=None,
                                                                  limit=1))
+
+    def test_test_command_refuses_an_scm_route_before_connecting(self):
+        # No config and no credentials: the SCM route is refused first, and nothing connects.
+        args = import_args(self.router_zip(), target="server", config_file=None, config_id=None,
+                           limit=1)
+        out = io.StringIO()
+        with mock.patch.object(tool, "connect", side_effect=AssertionError("connected")) as conn, \
+                contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            tool.cmd_test(args)
+        self.assertEqual(ctx.exception.code,
+                         "error: this benchmark routes to SCM, which has no TestRule verb. "
+                         "Force NCM with --target network if you meant to test it there.")
+        conn.assert_not_called()
 
     def test_scm_collision_and_suffix(self):
         xml = self.write("U_MS_Windows_Server_Test-xccdf.xml",
@@ -2850,6 +2938,1090 @@ class ContentFidelityTests(TempDirTest):
         self.assertTrue(description.startswith("Why The router must not forward directed broadcasts.\n\n"
                                                "False positives:\nNone known."))
         self.assertTrue(description.endswith("/ legacy V-78221, SV-92927"))
+
+
+# ---------------------------------------------------------------------------
+# 13. 2.4.0 quick fixes: the import hint, -o folder, the vendor-only scope advice,
+#     the SCM node query, registry check counts and the GUI's Rule mode
+# ---------------------------------------------------------------------------
+
+LSP_CHECK = "Verify the setting in the Local Security Policy. If it is not set, this is a finding."
+# One rule a registry check can be drafted from and one it cannot, as XCCDF groups and as
+# parsed rules.
+WIN_GROUPS = [("V-3001", "SV-3001r1_rule", "medium", reg_check(), "", "Set it."),
+              ("V-3002", "SV-3002r1_rule", "medium", LSP_CHECK, "", "Set it.")]
+WIN_TITLE = "Microsoft Windows Server 2022 Security Technical Implementation Guide"
+WIN_OS = tool.SERVER_OSES["windows"]
+
+
+def win_bench(bid="MS_Windows_Server_2022_STIG", title=WIN_TITLE):
+    return make_benchmark(bid, [make_rule(3001, check=reg_check()), make_rule(3002, check=LSP_CHECK)],
+                          title=title)
+
+
+class _Var:
+    """The get() surface of a tkinter variable, so App methods run without a window."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def get(self):
+        return self.value
+
+
+def gui_stub(**values):
+    """An App with no window: the summary pane and the detailed log become lists."""
+    app = tool.App.__new__(tool.App)
+    app.summary_lines, app.detail_lines = [], []
+    app._summary_line = lambda msg, tag=None: app.summary_lines.append((msg, tag))
+    app._log = app.detail_lines.append
+    app._show_issue = lambda: None
+    for name, value in values.items():
+        setattr(app, name, _Var(value))
+    return app
+
+
+class QuickFixTests(TempDirTest):
+    def chdir_tmp(self):
+        cwd = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, cwd)
+
+    def win_xml(self, name="U_MS_Windows_Server_2022_STIG-xccdf.xml"):
+        return self.write(name, xccdf_xml("MS_Windows_Server_2022_STIG", WIN_TITLE, WIN_GROUPS))
+
+    def win_zip(self):
+        return self.write("U_MS_Windows_Server_2022_STIG.zip", zip_bytes([
+            ("ms/ms-xccdf.xml", xccdf_xml("MS_Windows_Server_2022_MS_STIG", WIN_TITLE, WIN_GROUPS)),
+            ("dc/dc-xccdf.xml", xccdf_xml("MS_Windows_Server_2022_DC_STIG", WIN_TITLE, WIN_GROUPS))]))
+
+    # -- A1: the import hint repeats the options that change the import ------------
+
+    def test_import_hint_lists_only_the_options_that_differ_from_their_defaults(self):
+        self.assertEqual(tool.import_hint(import_args("U_X_STIG.zip")),
+                         "disa_stig_tool.py import U_X_STIG.zip --host <server> --api-token")
+        args = import_args("C:\\STIGs\\My STIG.zip", target="server", name="Lab Win",
+                           suffix="_v2", scm_probe_template="probe.yaml", config_type="Running",
+                           mode="heuristic", pattern_drafts="drafts.json", disabled=True,
+                           output="out.yaml", write_pattern_drafts="new-drafts.json")
+        self.assertEqual(tool.import_hint(args),
+                         'disa_stig_tool.py import "C:\\STIGs\\My STIG.zip" --target server '
+                         '--name "Lab Win" --suffix _v2 --scm-probe-template probe.yaml '
+                         "--config-type Running --mode heuristic --pattern-drafts drafts.json "
+                         "--disabled --host <server> --api-token")
+        # The scope options, in their order, quoted when they hold a space or a character
+        # a shell treats specially; nothing inside the quotes is escaped.
+        args = import_args("r.zip", grouping="Lab STIGs", vendor="O'Brien",
+                           machine_type="Cisco 19%", name='a"b')
+        self.assertEqual(tool.import_hint(args),
+                         'disa_stig_tool.py import r.zip --name "a"b" --grouping "Lab STIGs" '
+                         "--vendor \"O'Brien\" --machine-type \"Cisco 19%\" "
+                         "--host <server> --api-token")
+        args = import_args("r.zip", node_where="(Vendor = 'Cisco')")
+        self.assertIn("--node-where \"(Vendor = 'Cisco')\" --host", tool.import_hint(args))
+        for value in ("a&b", "a|b", "a<b", "a>b", "a^b", "a;b", "a(b", "a)b", "a\tb"):
+            self.assertEqual(tool._hint_value(value), f'"{value}"')
+        self.assertEqual(tool._hint_value("plain_v1.yaml"), "plain_v1.yaml")
+
+    def test_convert_prints_the_hint_and_the_registry_check_split(self):
+        self.chdir_tmp()
+        xml = self.win_xml()
+        args = import_args(xml, output=None, mode="heuristic", suffix="_v2")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            tool.cmd_build(args)
+        lines = out.getvalue().splitlines()
+        written = [f for f in os.listdir(self.tmp) if f.endswith(tool.SCM_POLICY_SUFFIX)]
+        self.assertEqual(len(written), 1)
+        with open(written[0], encoding="utf-8") as fh:
+            text = fh.read()
+        # The printed count is the file's: one rule reads the registry, one attests.
+        self.assertEqual(text.count("source: !scm.registry"), 1)
+        self.assertEqual(text.count("reviewed: False"), 1)
+        name = tool.scm_policy_name(tool.load_benchmarks(xml)[0], "_v2")
+        self.assertIn(f"wrote {written[0]}: SCM policy \"{name}\" — 2 rules (1 registry checks, "
+                      "1 manual-review attestations)", lines)
+        at = lines.index(f"import with:  disa_stig_tool.py import {tool._hint_value(xml)} "
+                         "--suffix _v2 --mode heuristic --host <server> --api-token")
+        self.assertEqual(lines[at + 1],
+                         "  or through the web console: Settings > SCM Settings > Policies > Import")
+        # Without heuristic the line keeps the manual-review wording.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            tool.cmd_build(import_args(xml, output=None))
+        self.assertIn(f"SCM policy \"{tool.scm_policy_name(tool.load_benchmarks(xml)[0], '_v1')}\" — "
+                      "2 manual-review rules", out.getvalue())
+
+    def test_ncm_convert_prints_the_hint_with_the_scope(self):
+        self.chdir_tmp()
+        path = self.router_zip()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            tool.cmd_build(import_args(path, output=None, grouping="Lab STIGs", suffix="_v3",
+                                       node_where="(Vendor = 'Cisco')"))
+        lines = out.getvalue().splitlines()
+        at = lines.index(f"import via the API with:  disa_stig_tool.py import {tool._hint_value(path)} "
+                         "--grouping \"Lab STIGs\" --node-where \"(Vendor = 'Cisco')\" --suffix _v3 "
+                         "--host <server> --api-token")
+        self.assertEqual(lines[at + 1],
+                         "  or through the web console: Compliance > Manage Policy Reports > Import")
+
+    # -- A3: convert -o accepts an existing folder ------------------------------------
+
+    def test_output_folder_takes_every_converted_file(self):
+        self.chdir_tmp()
+        scm_out, ncm_out, zip_out = (os.path.join(self.tmp, d) for d in ("scm", "ncm", "zip"))
+        for folder in (scm_out, ncm_out, zip_out):
+            os.mkdir(folder)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            tool.cmd_build(import_args(self.win_zip(), output=scm_out))
+            tool.cmd_build(import_args(self.router_zip(), output=ncm_out))
+            tool.cmd_build(import_args(self.write("Policies.zip", zip_bytes([
+                ("a.yaml", POLICY_LF), ("b.yml", ScmRoutingTests.POLICY_2)])), output=zip_out))
+        self.assertNotIn("is ignored", out.getvalue())
+        self.assertEqual(len([f for f in os.listdir(scm_out) if f.endswith(tool.SCM_POLICY_SUFFIX)]), 2)
+        self.assertEqual(len([f for f in os.listdir(ncm_out) if f.endswith(".ncm-report.xml")]), 2)
+        self.assertEqual(sorted(os.listdir(zip_out)), ["a.yaml", "b.yml"])
+        # Nothing landed in the working folder.
+        self.assertFalse([f for f in os.listdir(self.tmp)
+                          if f.endswith((tool.SCM_POLICY_SUFFIX, ".ncm-report.xml"))])
+        # Several outputs and -o naming a file still warn that -o is ignored.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            tool.cmd_build(import_args(self.router_zip(), output=os.path.join(self.tmp, "one.xml")))
+        self.assertIn("is ignored", out.getvalue())
+
+    def test_output_file_in_a_missing_folder_is_refused_before_anything_is_written(self):
+        self.chdir_tmp()
+        xml = self.win_xml()
+        missing = os.path.join(self.tmp, "missing", "x.scm-policy.yaml")
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "^the folder of -o " + re.escape(missing)
+                                        + " does not exist$"):
+                tool.cmd_build(import_args(xml, output=missing))
+        self.assertFalse([f for f in os.listdir(self.tmp) if f.endswith(tool.SCM_POLICY_SUFFIX)])
+        self.assertEqual(tool.output_target(None), (None, None))
+        self.assertEqual(tool.output_target(self.tmp), ("dir", self.tmp))
+        one = os.path.join(self.tmp, "one.yaml")
+        self.assertEqual(tool.output_target(one), ("file", one))
+        result = subprocess.run([sys.executable, PY_TOOL, "convert", xml, "-o", missing,
+                                 "--log-file", os.path.join(self.tmp, "o.log")],
+                                cwd=self.tmp, capture_output=True, timeout=120)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"error: the folder of -o ", result.stderr)
+        self.assertNotIn(b"Permission denied", result.stderr)
+
+    def test_output_ending_in_a_separator_must_be_an_existing_folder(self):
+        self.chdir_tmp()
+        xml = self.win_xml()
+        policy_zip = self.write("One.zip", zip_bytes([("a.yaml", POLICY_LF)]))
+        values = ["newdir/"] + (["newdir\\"] if os.name == "nt" else [])
+        for value in values:
+            for source in (xml, policy_zip):
+                with self.subTest(value=value, source=os.path.basename(source)):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        with self.assertRaises(ValueError) as cm:
+                            tool.cmd_build(import_args(source, output=value))
+                    self.assertEqual(str(cm.exception), f"the folder -o {value} does not exist")
+                    # Nothing was written, and no folder was made.
+                    self.assertEqual(sorted(os.listdir(self.tmp)),
+                                     ["One.zip", "U_MS_Windows_Server_2022_STIG-xccdf.xml"])
+            with self.assertRaises(ValueError):
+                tool.output_target(value)
+        # An existing folder named with a trailing separator is still a folder.
+        os.mkdir(os.path.join(self.tmp, "out"))
+        self.assertEqual(tool.output_target("out" + os.sep), ("dir", "out" + os.sep))
+        result = subprocess.run([sys.executable, PY_TOOL, "convert", xml, "-o", "newdir/",
+                                 "--log-file", os.path.join(self.tmp, "o.log")],
+                                cwd=self.tmp, capture_output=True, timeout=120)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"error: the folder -o newdir/ does not exist", result.stderr)
+
+    def test_output_file_takes_the_member_of_a_one_policy_zip(self):
+        self.chdir_tmp()
+        raw = POLICY_LF.encode("utf-8")
+        policy_zip = self.write("One.zip", zip_bytes([("a.yaml", POLICY_LF)]))
+        target = os.path.join(self.tmp, "mine.yaml")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            tool.cmd_build(import_args(policy_zip, output=target))
+        with open(target, "rb") as fh:
+            self.assertEqual(fh.read(), raw)          # bytes unchanged
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "a.yaml")))
+        self.assertNotIn("is ignored", out.getvalue())
+        self.assertIn(f"wrote {target}: SCM policy ", out.getvalue())
+        # Several members: -o is ignored with the warning, and each keeps its own name.
+        several = self.write("Two.zip", zip_bytes([("a.yaml", POLICY_LF),
+                                                   ("b.yml", ScmRoutingTests.POLICY_2)]))
+        other = os.path.join(self.tmp, "other.yaml")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            tool.cmd_build(import_args(several, output=other))
+        self.assertIn(f"warning: -o {other} is ignored: this source converts to 2 SCM policies, "
+                      "which are written under their own names", out.getvalue())
+        self.assertFalse(os.path.exists(other))
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "a.yaml")))
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "b.yml")))
+
+    # -- A4: the vendor-only scope advice reaches the console and the GUI ----------------
+
+    CLASSIC_IOS = make_benchmark("Cisco_IOS_Router_NDM_STIG", [], title="Cisco IOS Router NDM")
+    CLASSIC_SOURCE = "U_Cisco_IOS_Router_Y26M10_STIG.zip"
+
+    def test_vendor_only_note_carries_the_advice(self):
+        kind, scope, note = tool.resolve_route("auto", [self.CLASSIC_IOS], self.CLASSIC_SOURCE)
+        self.assertEqual(note, "target: NCM — vendor Cisco, platform IOS detected, node scope "
+                               "(Vendor = 'Cisco'): every Cisco node, routers and switches alike "
+                               "(MachineType holds the hardware model, not the operating system, "
+                               "on the server this was checked against). Pass --machine-type with "
+                               "a hardware model your nodes report (for example 'Cisco 19%') or "
+                               "--node-where to narrow it.")
+        self.assertTrue(tool.scope_is_vendor_only(scope))
+        xe = make_benchmark("Cisco_IOS_XE_Router_NDM_STIG", [], title="Cisco IOS XE Router NDM")
+        _kind, xe_scope, xe_note = tool.resolve_route("auto", [xe], "U_Cisco_IOS-XE_Router.zip")
+        self.assertNotIn("Pass --machine-type", xe_note)
+        self.assertFalse(tool.scope_is_vendor_only(xe_scope))
+        # The console sees it: convert prints the route note.
+        self.chdir_tmp()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            tool.cmd_build(import_args(self.router_zip(), output=None))
+        self.assertIn("routers and switches alike", out.getvalue())
+        self.assertIn("Pass --machine-type with a hardware model", out.getvalue())
+
+    def test_gui_shows_the_vendor_only_advice_in_the_summary(self):
+        _kind, scope, note = tool.resolve_route("auto", [self.CLASSIC_IOS], self.CLASSIC_SOURCE)
+        hint = ("In this window, type a narrower scope into the NCM node scope box, for example "
+                "(Vendor = 'Cisco' AND MachineType LIKE 'Cisco 19%').")
+        self.assertEqual(tool.gui_scope_notice(scope, note), [note, hint])
+        app = gui_stub(target="Automatic", node_where="(auto — from the detected vendor)")
+        self.assertEqual(app._resolve_ncm_scope([self.CLASSIC_IOS], self.CLASSIC_SOURCE), scope)
+        self.assertEqual(app.summary_lines, [(f"[NCM] {self.CLASSIC_SOURCE}: {note}", "warn"),
+                                             (f"[NCM] {self.CLASSIC_SOURCE}: {hint}", "warn")])
+        self.assertEqual(app.detail_lines, [note])
+        # A scope with a MachineType pattern, a vendor without a platform and an explicit
+        # scope show nothing extra.
+        xe = make_benchmark("Cisco_IOS_XE_Router_NDM_STIG", [], title="Cisco IOS XE Router NDM")
+        app = gui_stub(target="Automatic", node_where="(auto — from the detected vendor)")
+        app._resolve_ncm_scope([xe], "U_Cisco_IOS-XE_Router.zip")
+        self.assertEqual(app.summary_lines, [])
+        juniper = tool.resolve_route("auto", [make_benchmark("J", [], title="Juniper SRX SG NDM")],
+                                     "U_Juniper_SRX.zip")
+        self.assertEqual(tool.gui_scope_notice(juniper[1], juniper[2]), [])
+        explicit = tool.resolve_ncm_scope([self.CLASSIC_IOS], self.CLASSIC_SOURCE, "(Vendor = 'Cisco')")
+        self.assertEqual(tool.gui_scope_notice(explicit, "x"), [])
+
+    def test_vendor_only_preflight_prints_the_machine_types(self):
+        fake = FakeSwis()
+        fake.nodes = [("Cisco", "Catalyst 37xx Stack"), ("Cisco", "Cisco 1941K9"),
+                      ("Juniper", "Juniper SRX 340")]
+        scope = tool.resolve_route("auto", [self.CLASSIC_IOS], self.CLASSIC_SOURCE)[1]
+        lines, log = capture()
+        self.assertEqual(tool.scope_preflight(fake, scope, log=log), 2)
+        self.assertIn("Vendor 'Cisco' nodes by MachineType: Catalyst 37xx Stack (1); "
+                      "Cisco 1941K9 (1)", lines)
+        juniper = tool.resolve_route("auto", [make_benchmark("J", [], title="Juniper SRX SG NDM")],
+                                     "U_Juniper_SRX.zip")[1]
+        lines, log = capture()
+        tool.scope_preflight(fake, juniper, log=log)
+        self.assertIn("Vendor 'Juniper' nodes by MachineType: Juniper SRX 340 (1)", lines)
+        # A MachineType pattern or an explicit scope keeps the sample in the log only.
+        for scope in (tool.resolve_route("auto", [self.CLASSIC_IOS], self.CLASSIC_SOURCE,
+                                         machine_type="Cisco 19%")[1],
+                      tool.resolve_ncm_scope([], "x.zip", "(Vendor = 'Cisco')")):
+            lines, log = capture()
+            tool.scope_preflight(fake, scope, allow_empty=True, log=log)
+            self.assertFalse([line for line in lines if "nodes by MachineType" in line], lines)
+
+    # -- A5: the node query after an SCM import ------------------------------------------
+
+    def test_scm_node_where(self):
+        cases = {
+            WIN_TITLE: "MachineType LIKE '%Windows%2022%' AND ObjectSubType = 'Agent'",
+            "Microsoft Windows Server 2019 STIG": "MachineType LIKE '%Windows%2019%' AND ObjectSubType = 'Agent'",
+            "Microsoft WINDOWS 2025 Server": "MachineType LIKE '%Windows%2025%' AND ObjectSubType = 'Agent'",
+            "Microsoft Windows 11 Security Technical Implementation Guide":
+                "MachineType LIKE '%Windows 11%' AND ObjectSubType = 'Agent'",
+            "Microsoft Windows 10 STIG": "MachineType LIKE '%Windows 10%' AND ObjectSubType = 'Agent'",
+            "Microsoft Windows Defender Antivirus STIG":
+                "MachineType LIKE '%Windows%' AND ObjectSubType = 'Agent'",
+            # "10" inside a longer number is not a version.
+            "Windows 100 Lab": "MachineType LIKE '%Windows%' AND ObjectSubType = 'Agent'",
+        }
+        for title, expected in cases.items():
+            self.assertEqual(tool.scm_node_where(make_benchmark("W", [], title=title), WIN_OS),
+                             expected, title)
+        # Other families keep the routing condition; the agent requirement was not checked.
+        rhel = tool.SERVER_OSES["rhel"]
+        self.assertEqual(tool.scm_node_where(make_benchmark("R", [], title="Red Hat 9"), rhel),
+                         "MachineType LIKE '%Red Hat%'")
+        self.assertEqual(tool.scm_node_where(make_benchmark("U", [], title="Windows 11"),
+                                             tool.UNKNOWN_SERVER_OS), "MachineType LIKE '%'")
+        # SERVER_OSES, which routes, is unchanged.
+        self.assertEqual(WIN_OS, ("Windows", "MachineType LIKE '%Windows%'", "windows"))
+
+    def test_scm_import_prints_the_split_the_node_query_and_the_evaluate_command(self):
+        fake = FakeSwis()
+        b = win_bench()
+        name = tool.scm_policy_name(b, "_v1")
+        lines, log = capture()
+        tool.import_scm_benchmarks(fake, [b], WIN_OS, log=log, mode="heuristic")
+        sent = fake.verbs("ImportPolicy")[0][2][0]
+        n_checks = len(tool.scm_registry_checks(b, "windows", "heuristic"))
+        self.assertEqual(n_checks, 1)
+        self.assertEqual(sent.count("source: !scm.registry"), n_checks)
+        split = "2 rules (1 registry checks, 1 manual-review attestations)"
+        at = lines.index(f"imported SCM policy \"{name}\" (PolicyID 101) — {split}")
+        self.assertEqual(lines[at + 1:at + 8], [
+            f"SCM policy \"{name}\" (PolicyID 101) — {split} defined",
+            "SCM totals: 1 policy(ies), 2 rule(s) (1 registry checks, 1 manual-review "
+            "attestations) imported",
+            "Assign to your Windows nodes under Settings → SCM Settings → Policies (or "
+            "Orion.PolicyEngine.Policy.AssignToEntity). Find them with:",
+            "  SELECT NodeID, Caption, MachineType, ObjectSubType FROM Orion.Nodes WHERE "
+            "MachineType LIKE '%Windows%2022%' AND ObjectSubType = 'Agent'",
+            "(agent nodes only: on the server this tool was checked against, SCM left nodes "
+            "polled over WMI Unknown with the polling error \"Agent missing\")",
+            "assign and evaluate with:  disa_stig_tool.py evaluate --policy-id 101 --node-id "
+            "<NodeID> --host <server> --api-token",
+            lines[at + 7]])
+        self.assertTrue(lines[at + 7].startswith("SCM evaluates an assigned policy once a day"))
+        self.assertIn("Orion.PolicyEngine.Rule.DisableReason", lines[at + 7])
+
+    def test_scm_import_lists_each_distinct_query_once_and_every_policy(self):
+        fake = FakeSwis()
+        benches = [win_bench("MS_Windows_Server_2022_MS_STIG", "Microsoft Windows Server 2022 MS STIG"),
+                   win_bench("MS_Windows_Server_2022_DC_STIG", "Microsoft Windows Server 2022 DC STIG"),
+                   win_bench("MS_Windows_Server_2019_STIG", "Microsoft Windows Server 2019 STIG")]
+        lines, log = capture()
+        tool.import_scm_benchmarks(fake, benches, WIN_OS, log=log)
+        queries = [line for line in lines if line.startswith("  SELECT NodeID")]
+        self.assertEqual(queries, [
+            "  SELECT NodeID, Caption, MachineType, ObjectSubType FROM Orion.Nodes WHERE "
+            "MachineType LIKE '%Windows%2022%' AND ObjectSubType = 'Agent'",
+            "  SELECT NodeID, Caption, MachineType, ObjectSubType FROM Orion.Nodes WHERE "
+            "MachineType LIKE '%Windows%2019%' AND ObjectSubType = 'Agent'"])
+        self.assertEqual([line.split("--policy-id ")[1].split()[0] for line in lines
+                          if line.startswith("assign and evaluate with:")], ["101", "102", "103"])
+        # Manual mode states the plain manual-review count, in every line and the totals.
+        self.assertIn("SCM totals: 3 policy(ies), 6 manual-review rule(s) imported", lines)
+        self.assertEqual(len([line for line in lines if line.endswith("— 2 manual-review rules")]), 3)
+        # Linux keeps its routing condition and gets no agent note.
+        fake = FakeSwis()
+        lines, log = capture()
+        tool.import_scm_benchmarks(fake, [make_benchmark("RHEL_9_STIG", [make_rule(1)],
+                                                         title="Red Hat Enterprise Linux 9 STIG")],
+                                   tool.SERVER_OSES["rhel"], log=log)
+        self.assertIn("  SELECT NodeID, Caption, MachineType, ObjectSubType FROM Orion.Nodes WHERE "
+                      "MachineType LIKE '%Red Hat%'", lines)
+        self.assertNotIn(tool.SCM_AGENT_NOTE, lines)
+
+    # -- A6: one decision for the registry checks, and the count split -------------------
+
+    def test_registry_check_count_matches_the_generated_policy(self):
+        bench = make_benchmark("Reg_STIG", [make_rule(40 + n, check=t) for n, t in enumerate(REG_CASES)])
+        checks = tool.scm_registry_checks(bench, "windows", "heuristic")
+        self.assertEqual(len(checks), sum(1 for _t, e in REG_EXPECTED if e))
+        text = tool.xccdf_to_scm_yaml(bench, mode="heuristic")
+        self.assertEqual(text.count("reviewed: False"), len(REG_CASES) - len(checks))
+        for family, mode in (("windows", "manual"), ("windows", "blocks"), ("linux", "heuristic"),
+                             ("unknown", "heuristic")):
+            self.assertEqual(tool.scm_registry_checks(bench, family, mode), {}, (family, mode))
+        self.assertEqual(tool.scm_rule_split(278, 69),
+                         "278 rules (69 registry checks, 209 manual-review attestations)")
+        self.assertEqual(tool.scm_rule_split(278, 0), "278 manual-review rules")
+
+    def test_import_summary_states_the_split_only_for_converted_policies(self):
+        self.assertEqual(tool.scm_import_summary([("A", 1, 10, 4), ("B", 2, 5, 0)]), [
+            "SCM policy \"A\" (PolicyID 1) — 10 rules (4 registry checks, 6 manual-review "
+            "attestations) defined",
+            "SCM policy \"B\" (PolicyID 2) — 5 manual-review rules defined",
+            "SCM totals: 2 policy(ies), 15 rule(s) (4 registry checks, 11 manual-review "
+            "attestations) imported"])
+        self.assertEqual(tool.scm_import_summary([("A", None, 3, 0)], "written")[-1],
+                         "SCM totals: 1 policy(ies), 3 manual-review rule(s) written")
+        # A ready-made policy keeps the plain count, and so does a total that includes it.
+        self.assertEqual(tool.scm_import_summary([("P", 7, 12), ("A", 1, 10, 4)]), [
+            "SCM policy \"P\" (PolicyID 7) — 12 rules defined",
+            "SCM policy \"A\" (PolicyID 1) — 10 rules (4 registry checks, 6 manual-review "
+            "attestations) defined",
+            "SCM totals: 2 policy(ies), 22 rule(s) imported"])
+
+    # -- A2: the GUI's Rule mode reaches SCM ------------------------------------------------
+
+    def test_gui_rule_mode_entries(self):
+        self.assertEqual(tool.RULE_MODE_CHOICES, (
+            "manual - every rule flags for review (recommended)",
+            "heuristic - NCM: draft patterns; Windows SCM: registry checks",
+            "blocks - NCM: Advanced Config Search; SCM: as manual"))
+        self.assertEqual([tool.gui_rule_mode(c) for c in tool.RULE_MODE_CHOICES],
+                         ["manual", "heuristic", "blocks"])
+        for label in ("", None, "bogus - x", "heuristic— no space"):
+            self.assertEqual(tool.gui_rule_mode(label), "manual", label)
+        # A label from an older build (em dash) still names its mode by the first word.
+        self.assertEqual(tool.gui_rule_mode("heuristic — draft patterns"), "heuristic")
+
+    def test_gui_scm_conversion_and_import_use_the_rule_mode(self):
+        xml = self.win_xml()
+        for choice, has_checks, count in (
+                (0, False, "2 manual-review rules"),
+                (1, True, "2 rules (1 registry checks, 1 manual-review attestations)")):
+            app = gui_stub(mode=tool.RULE_MODE_CHOICES[choice], suffix="_v1")
+            self.assertTrue(app._do_scm(None, xml, True, "[SCM]"))
+            written = [f for f in os.listdir(self.tmp) if f.endswith(tool.SCM_POLICY_SUFFIX)]
+            self.assertEqual(len(written), 1)
+            with open(os.path.join(self.tmp, written[0]), encoding="utf-8") as fh:
+                self.assertEqual("!scm.registry" in fh.read(), has_checks)
+            self.assertTrue(any(msg.startswith(f"SUCCESS [SCM] wrote {written[0]} — ")
+                                and msg.endswith(f", {count} defined") for msg, _t in app.summary_lines),
+                            app.summary_lines)
+        fake = FakeSwis()
+        app = gui_stub(mode=tool.RULE_MODE_CHOICES[1], suffix="_v1")
+        self.assertTrue(app._do_scm(fake, xml, False, "[SCM]"))
+        self.assertIn("!scm.registry", fake.verbs("ImportPolicy")[0][2][0])
+        name = tool.scm_policy_name(tool.load_benchmarks(xml)[0], "_v1")
+        self.assertIn((f"SUCCESS [SCM] \"{name}\" (PolicyID 101) — 2 rules (1 registry checks, "
+                       "1 manual-review attestations) defined", "success"), app.summary_lines)
+        self.assertIn(("[SCM] SCM totals: 1 policy(ies), 2 rule(s) (1 registry checks, "
+                       "1 manual-review attestations) imported", "success"), app.summary_lines)
+        self.assertIn("assign and evaluate with:  disa_stig_tool.py evaluate --policy-id 101 "
+                      "--node-id <NodeID> --host <server> --api-token", app.detail_lines)
+        self.assertIn(tool.SCM_AGENT_NOTE, app.detail_lines)
+
+    # -- A7 and B: help text -------------------------------------------------------------
+
+    def test_help_texts(self):
+        parser = tool.build_parser()
+        sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+        helps = {a.dest: a.help for a in sub._choices_actions}
+        self.assertEqual(helps["import"], "import into NCM (policy report, policies and rules; "
+                                          "starts caching) or SCM (a compliance policy) via SWIS")
+        self.assertEqual(helps["evaluate"], "SCM: assign an imported policy to nodes, evaluate it "
+                                            "now and report passed, failed and unknown rules per node")
+        convert = {a.dest: a.help for a in sub.choices["convert"]._actions}
+        self.assertEqual(convert["output"], "output file, for a source that converts to one NCM "
+                                            "report or SCM policy, or an existing folder to write "
+                                            "every converted file into")
+        self.assertEqual(convert["mode"], (
+            "manual (default): NCM rules carry a sentinel pattern and flag for review; SCM rules "
+            "are manual-review attestations. heuristic: seed one draft pattern from the STIG check "
+            "text; for a Windows SCM policy, a registry check where the check text states one "
+            "exact HKLM REG_DWORD value and no \"not applicable\" condition. blocks: the check "
+            "text's configuration example blocks become an Advanced Config Search (every block "
+            "must be found, AND); an SCM policy is generated as in manual."))
+        evaluate = {a.dest: a.help for a in sub.choices["evaluate"]._actions}
+        self.assertEqual(evaluate["node_id"], "NodeID to assign and evaluate; repeat it for several "
+                                              "(at most 100). Default: the nodes the policy is "
+                                              "already assigned to, up to 100")
+        args = parser.parse_args(["evaluate", "--host", "orion.example.com", "--api-token",
+                                  "--policy-id", "12", "--node-id", "41", "--node-id", "42"])
+        self.assertEqual((args.cmd, args.policy_id, args.node_id, args.wait, args.no_poll,
+                          args.dry_run, args.csv), ("evaluate", 12, [41, 42], 600, False, False, None))
+
+    def test_scm_test_refusal_points_at_evaluate(self):
+        path = self.write("p.yaml", POLICY_LF)
+        with self.assertRaises(SystemExit) as cm:
+            tool.cmd_test(argparse.Namespace(path=path))
+        self.assertEqual(cm.exception.code,
+                         "error: rule testing is an NCM feature; for an SCM policy, import it and "
+                         "run evaluate (assigns it to nodes, evaluates now and reports the results)")
+
+
+# ---------------------------------------------------------------------------
+# 14. 2.4.0 evaluate: assign an SCM policy, evaluate it now, report the results
+# ---------------------------------------------------------------------------
+
+REG_CONDITION = ("!equals\nexpected: 1\nsource: !scm.registry\n"
+                 "  key: HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Test\\\n  name: TestValue\n")
+# The attestation as the server stores it: re-serialized with single quotes.
+SERVER_ATTESTATION = ("!matches\nexpression: 'V-3002 reviewed: True'\nsource: !scm.powershell\n"
+                      "  script: Write-Host 'V-3002 reviewed: False'\n")
+# A !matches condition that is not this tool's attestation.
+OTHER_CONDITION = "!matches\nexpression: 'Enabled'\nsource: !scm.powershell\n  script: Get-Thing\n"
+# The rule-kind table the PowerShell suite asserts with the same inputs: the attestation
+# test comes first, so an attestation whose probe reads the registry (a
+# --scm-probe-template with an !scm.registry source) is still an attestation.
+_REGISTRY_ATTESTATION = ('!matches\nexpression: "V-1 reviewed: True"\nsource: !scm.registry\n'
+                         'key: HKEY_LOCAL_MACHINE\\SOFTWARE\\X\nname: "V-1"\n')
+RULE_KIND_CASES = [
+    ('!matches\nexpression: "V-1 reviewed: True"\nsource: !scm.powershell.script\n...',
+     "attestation"),
+    ("  condition: !matches\n    expression: 'V-1 reviewed: True'\n    source: !scm.powershell\n"
+     "      script: Write-Host 'V-1 reviewed: False'\n", "attestation"),
+    (_REGISTRY_ATTESTATION, "attestation"),
+    (_REGISTRY_ATTESTATION.replace('"', "'"), "attestation"),
+    ("!equals\nexpected: 1\nsource: !scm.registry\nkey: ...\nname: ...\n", "registry"),
+    ("!equals\nexpression: 'V-1 reviewed: True'\n", "other"),
+    ("!contains\nvalue: 'x reviewed: True'\n", "other"),
+    ("!matches {expression: 'V-1 reviewed: True', source: x}", "other"),
+    ("!matches\nexpression: 'V-1 reviewed: True' # note\n", "other"),
+    ("", "other"),
+    (None, "other"),
+]
+EVALUATED = "2026-12-07T04:13:59.1000000"
+NOTE_FAILED = ("note: manual-review attestations fail until an engineer reviews each rule and "
+               "disables or replaces it; see README \"Why un-reviewed SCM rules show Failed\"")
+
+
+def eval_row(rule_id, status, condition, enabled=True, last=EVALUATED):
+    return {"StatusName": status, "DetailsUrl": f"https://orion.example.com/details/{rule_id}",
+            "LastUpdate": last, "RuleID": rule_id, "DisplayId": f"V-{rule_id}",
+            "Name": f"Rule {rule_id}", "Enabled": enabled, "ConditionYAML": condition}
+
+
+def eval_server():
+    """Two policies; policy 12 assigned to node 41, which has one rule of each kind, one
+    of them disabled. Node 41's evaluation finishes on the second check: the first
+    returns the baseline instant in the other format the server uses."""
+    fake = FakeSwis()
+    fake.scm += [{"PolicyID": 12, "Name": "Windows Server 2022 STIG_v1", "UniqueId": "u12", "Rules": 3},
+                 {"PolicyID": 13, "Name": "Windows Server 2022 STIG_v2", "UniqueId": "u13", "Rules": 3}]
+    fake.scm_nodes = {41: ("WEB01", "Windows 2022 Server", "Agent"),
+                      42: ("WEB02", "Windows 2022 Server", "WMI"),
+                      43: ("APP03", "Windows 2025 Server", "Agent")}
+    fake.scm_assigned = {12: ["41"]}
+    fake.scm_rows[(12, "41")] = [eval_row(3, "Failed", SERVER_ATTESTATION),
+                                 eval_row(1, "Passed", REG_CONDITION),
+                                 eval_row(2, "Unknown", OTHER_CONDITION, enabled=False)]
+    fake.scm_last[(12, "41")] = ["2026-12-07T04:10:59.2959679Z", "2026-12-07T04:10:59.2950000", EVALUATED]
+    return fake
+
+
+NODE_41_RESULT = [
+    "node 41 WEB01: 1 passed, 1 failed, 1 unknown of 3 rule(s), evaluated 2026-12-07 04:13:59.100 "
+    "(server time)",
+    "  registry checks: 1 passed, 0 failed, 0 unknown",
+    "  manual-review attestations: 0 passed, 1 failed, 0 unknown",
+    "  other rules: 0 passed, 0 failed, 1 unknown"]
+
+
+class FakeClock:
+    """time.monotonic and time.sleep for the wait loop: sleeping moves the clock."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.sleeps = []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def evaluate_args(**overrides):
+    values = dict(host="orion.example.com", port=17774, user=None, api_token=True, policy_id=None,
+                  policy_name=None, node_id=None, no_poll=False, wait=600, dry_run=False, csv=None)
+    values.update(overrides)
+    return argparse.Namespace(**values)
+
+
+class EvaluateTests(TempDirTest):
+    def queries(self, fake, swql):
+        return [c for c in fake.calls if c[0] == "query" and c[1] == swql]
+
+    def test_default_targets_wait_for_a_later_timestamp(self):
+        fake = eval_server()
+        clock = FakeClock()
+        lines, log = capture()
+        result = tool.evaluate_scm_policy(fake, policy_id=12, log=log, sleep=clock.sleep,
+                                          clock=clock, interval=30)
+        self.assertEqual(lines, [
+            "evaluating SCM policy \"Windows Server 2022 STIG_v1\" (PolicyID 12) on 1 node(s)",
+            "  node 41 WEB01 (Windows 2022 Server, Agent): already assigned",
+            "started the evaluation on node 41 WEB01",
+            "waiting up to 600 s for the evaluation (checked every 30 s)",
+            "  0/1 node(s) evaluated (30 s)",
+            "  1/1 node(s) evaluated (60 s)",
+            *NODE_41_RESULT,
+            "SCM policy \"Windows Server 2022 STIG_v1\": 1 node(s); 1 passed, 1 failed, 1 unknown; "
+            "1 rule(s) disabled in the policy",
+            NOTE_FAILED])
+        self.assertEqual(clock.sleeps, [30, 30])
+        # Already assigned: no AssignToEntity, one PollNowAndEvaluate with the node's Uri.
+        self.assertEqual([c[1:] for c in fake.verbs()],
+                         [("PollNowAndEvaluate", (12, fake.node_uri(41)))])
+        node = result["nodes"][0]
+        self.assertEqual((node["baseline"], node["finished"]),
+                         ("2026-12-07T04:10:59.295", "2026-12-07T04:13:59.100"))
+        self.assertEqual(result["unfinished"], [])
+        self.assertEqual(self.queries(fake, tool.EVAL_LAST_UPDATE)[0][2], {"p": 12, "n": "41"})
+
+    def test_unassigned_node_is_assigned_then_polled_with_a_warning(self):
+        fake = eval_server()
+        fake.scm_rows[(12, "42")] = [eval_row(1, None, REG_CONDITION, last=None),
+                                     eval_row(2, "Unknown", SERVER_ATTESTATION, last=None)]
+        fake.scm_errors[(12, "42")] = [{"ErrorTypeTitle": "Evaluation failed", "N": 2}]
+        fake.scm_polling[42] = [{"Type": 2, "Message": None}, {"Type": 7, "Message": "Probe timed out"}]
+        # A new assignment has no rule rows yet (no row, then a null MAX), then a time.
+        fake.scm_last[(12, "42")] = [FakeSwis.NO_ROW, None, "2026-12-07T04:12:00Z"]
+        clock = FakeClock()
+        lines, log = capture()
+        result = tool.evaluate_scm_policy(fake, policy_id=12, node_ids=[42, 41], log=log,
+                                          sleep=clock.sleep, clock=clock, interval=30)
+        self.assertEqual(lines, [
+            "warning: node 42 WEB02 is polled over WMI, not by an agent; on the server this tool "
+            "was checked against, SCM left such nodes Unknown with the polling error \"Agent missing\"",
+            "evaluating SCM policy \"Windows Server 2022 STIG_v1\" (PolicyID 12) on 2 node(s)",
+            "  node 42 WEB02 (Windows 2022 Server, WMI): will be assigned",
+            "  node 41 WEB01 (Windows 2022 Server, Agent): already assigned",
+            "assigned PolicyID 12 to node 42 WEB02",
+            "started the evaluation on node 42 WEB02",
+            "started the evaluation on node 41 WEB01",
+            "waiting up to 600 s for the evaluation (checked every 30 s)",
+            "  0/2 node(s) evaluated (30 s)",
+            "  2/2 node(s) evaluated (60 s)",
+            "node 42 WEB02: 0 passed, 0 failed, 2 unknown of 2 rule(s), evaluated never (server time)",
+            "  registry checks: 0 passed, 0 failed, 1 unknown",
+            "  manual-review attestations: 0 passed, 0 failed, 1 unknown",
+            "  rule evaluation errors: 2 (Evaluation failed x2)",
+            "  SCM polling error on this node: type 2 (agent missing)",
+            "  SCM polling error on this node: type 7: Probe timed out",
+            *NODE_41_RESULT,
+            "SCM policy \"Windows Server 2022 STIG_v1\": 2 node(s); 1 passed, 1 failed, 3 unknown; "
+            "1 rule(s) disabled in the policy",
+            NOTE_FAILED])
+        self.assertEqual([c[1:] for c in fake.verbs()], [
+            ("AssignToEntity", (12, fake.node_uri(42), None)),
+            ("PollNowAndEvaluate", (12, fake.node_uri(42))),
+            ("PollNowAndEvaluate", (12, fake.node_uri(41)))])
+        self.assertEqual(fake.scm_assigned[12], ["41", "42"])
+        self.assertEqual([n["finished"] for n in result["nodes"]],
+                         ["2026-12-07T04:12:00.000", "2026-12-07T04:13:59.100"])
+
+    def test_wait_zero_starts_the_evaluation_and_reads_at_once(self):
+        fake = eval_server()
+        lines, log = capture()
+        result = tool.evaluate_scm_policy(fake, policy_id=12, wait=0, log=log,
+                                          sleep=lambda s: self.fail("slept"))
+        self.assertIn("not waiting (--wait 0): the results below are from the previous "
+                      "evaluation, if any", lines)
+        self.assertEqual(len(self.queries(fake, tool.EVAL_LAST_UPDATE)), 1)   # the baseline only
+        self.assertEqual(result["unfinished"], [])
+
+    def test_dry_run_and_no_poll_change_nothing(self):
+        fake = eval_server()
+        lines, log = capture()
+        result = tool.evaluate_scm_policy(fake, policy_id=12, node_ids=[43], dry_run=True, log=log)
+        self.assertEqual(lines, [
+            "evaluating SCM policy \"Windows Server 2022 STIG_v1\" (PolicyID 12) on 1 node(s)",
+            "  node 43 APP03 (Windows 2025 Server, Agent): will be assigned",
+            "dry run: nothing was assigned or evaluated"])
+        self.assertEqual(result["results"], [])
+        self.assertEqual(fake.verbs(), [])
+        self.assertEqual(self.queries(fake, tool.EVAL_RULES), [])
+
+        fake = eval_server()
+        lines, log = capture()
+        result = tool.evaluate_scm_policy(fake, policy_id=12, node_ids=[41, 43], no_poll=True, log=log)
+        self.assertEqual(lines, [
+            "node 43 APP03: not assigned to this policy; nothing to read",
+            "reading the current results of SCM policy \"Windows Server 2022 STIG_v1\" (PolicyID 12) "
+            "on 1 node(s)",
+            "  node 41 WEB01 (Windows 2022 Server, Agent)",
+            *NODE_41_RESULT,
+            "SCM policy \"Windows Server 2022 STIG_v1\": 1 node(s); 1 passed, 1 failed, 1 unknown; "
+            "1 rule(s) disabled in the policy",
+            NOTE_FAILED])
+        self.assertEqual(fake.verbs(), [])
+        self.assertEqual(self.queries(fake, tool.EVAL_LAST_UPDATE), [])
+        csv_path = os.path.join(self.tmp, "none.csv")
+        with self.assertRaises(tool.SwisError) as cm:
+            tool.evaluate_scm_policy(fake, policy_id=12, node_ids=[43], no_poll=True, log=log,
+                                     csv_path=csv_path)
+        self.assertEqual(str(cm.exception), "none of the target nodes is assigned to PolicyID 12; "
+                                            "nothing to read (without --no-poll, evaluate assigns them)")
+        self.assertFalse(os.path.exists(csv_path))
+
+    def test_policy_by_id_and_by_name(self):
+        fake = eval_server()
+        self.assertEqual(tool.resolve_scm_policy(fake, policy_id=12)["name"], "Windows Server 2022 STIG_v1")
+        self.assertEqual(tool.resolve_scm_policy(fake, policy_name="Windows Server 2022 STIG_v2")["id"], 13)
+        cases = [
+            (dict(policy_id=99), "no SCM policy with PolicyID 99"),
+            (dict(policy_name="Windows Server 2022 STIG"),
+             "no SCM policy named \"Windows Server 2022 STIG\"; policies whose names start with it: "
+             "\"Windows Server 2022 STIG_v1\" (PolicyID 12), \"Windows Server 2022 STIG_v2\" (PolicyID 13)"),
+            (dict(policy_name="Red Hat"), "no SCM policy named \"Red Hat\""),
+        ]
+        for kwargs, message in cases:
+            with self.assertRaises(tool.SwisError) as cm:
+                tool.resolve_scm_policy(fake, **kwargs)
+            self.assertEqual(str(cm.exception), message)
+        self.assertEqual(self.queries(fake, tool.EVAL_POLICY_LIKE)[0][2], {"p": "Windows Server 2022 STIG%"})
+        fake.scm += [{"PolicyID": 20, "Name": "Dup", "UniqueId": "d1", "Rules": 1},
+                     {"PolicyID": 21, "Name": "Dup", "UniqueId": "d2", "Rules": 1}]
+        with self.assertRaises(tool.SwisError) as cm:
+            tool.resolve_scm_policy(fake, policy_name="Dup")
+        self.assertEqual(str(cm.exception), "2 SCM policies are named \"Dup\" (PolicyID 20, 21); "
+                                            "pass --policy-id")
+
+    def test_refusals_before_anything_is_written(self):
+        fake = eval_server()
+        with self.assertRaises(tool.SwisError) as cm:
+            tool.evaluate_scm_policy(fake, policy_id=13, log=None)
+        self.assertEqual(str(cm.exception),
+                         "PolicyID 13 is assigned to no node; pass --node-id <NodeID> (find agent "
+                         "nodes with: SELECT NodeID, Caption, MachineType, ObjectSubType FROM "
+                         "Orion.Nodes WHERE ObjectSubType = 'Agent')")
+        # An unknown NodeID after one that would be assigned: nothing is assigned.
+        with self.assertRaises(tool.SwisError) as cm:
+            tool.evaluate_scm_policy(fake, policy_id=12, node_ids=[42, 99], log=None)
+        self.assertEqual(str(cm.exception), "no node with NodeID 99")
+        self.assertEqual(fake.verbs(), [])
+
+    def test_timeout_prints_the_results_then_exits_with_an_error(self):
+        fake = eval_server()
+        fake.scm_last[(12, "41")] = ["2026-12-07T04:10:59.2959679Z"]     # never advances
+        clock = FakeClock()
+        out = io.StringIO()
+        with mock.patch.object(tool, "connect", return_value=fake), contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit) as cm:
+                tool.cmd_evaluate(evaluate_args(policy_id=12, wait=45), sleep=clock.sleep,
+                                  clock=clock, interval=30)
+        self.assertEqual(cm.exception.code,
+                         "error: the evaluation did not finish on 1 node(s) within 45 s (41); their "
+                         "results above are from the previous evaluation, if any. Run evaluate "
+                         "again later with --no-poll to read them.")
+        self.assertEqual(clock.sleeps, [30, 15])     # never past the deadline
+        printed = out.getvalue().splitlines()
+        self.assertIn("  0/1 node(s) evaluated (30 s)", printed)
+        self.assertIn("  0/1 node(s) evaluated (45 s)", printed)
+        self.assertIn(NODE_41_RESULT[0], printed)
+
+    def test_csv_from_the_command(self):
+        fake = eval_server()
+        fake.scm_nodes[41] = ("WEB01 Café", "Windows 2022 Server", "Agent")
+        path = os.path.join(self.tmp, "results.csv")
+        clock = FakeClock()
+        out = io.StringIO()
+        with mock.patch.object(tool, "connect", return_value=fake), contextlib.redirect_stdout(out):
+            result = tool.cmd_evaluate(evaluate_args(policy_id=12, csv=path), sleep=clock.sleep,
+                                       clock=clock, interval=30)
+        self.assertIn(f"wrote {path}: 3 rule result(s)", out.getvalue().splitlines())
+        with open(path, "rb") as fh:
+            data = fh.read()
+        self.assertEqual(data, tool.evaluation_csv(result["results"]).encode("utf-8"))
+        self.assertFalse(data.startswith(b"\xef\xbb\xbf"))
+        self.assertEqual(data.split(b"\r\n")[1:4], [
+            b'"41","WEB01 Caf\xc3\xa9","1","V-1","Rule 1","registry","Passed","True",'
+            b'"https://orion.example.com/details/1"',
+            b'"41","WEB01 Caf\xc3\xa9","2","V-2","Rule 2","other","Unknown","False",'
+            b'"https://orion.example.com/details/2"',
+            b'"41","WEB01 Caf\xc3\xa9","3","V-3","Rule 3","attestation","Failed","True",'
+            b'"https://orion.example.com/details/3"'])
+
+    def test_csv_bytes_quoting_and_formula_guard(self):
+        node_a, node_b = {"id": 41, "caption": 'WEB "01"'}, {"id": 43, "caption": "APP03"}
+        rows_a = [dict(eval_row(10, "Failed", SERVER_ATTESTATION), Name='=HYPERLINK("x")'),
+                  dict(eval_row(9, None, REG_CONDITION, enabled=False), DisplayId="-V-9", Name="+1",
+                       DetailsUrl="@x")]
+        rows_b = [dict(eval_row(1, "\tPassed", OTHER_CONDITION), Name="\rLead", DetailsUrl=None)]
+        self.assertEqual(tool.evaluation_csv([(node_a, rows_a), (node_b, rows_b)]), (
+            '"NodeID","Node","RuleID","DisplayId","Rule","Kind","Status","Enabled","DetailsUrl"\r\n'
+            '"41","WEB ""01""","9","\'-V-9","\'+1","registry","","False","\'@x"\r\n'
+            '"41","WEB ""01""","10","V-10","\'=HYPERLINK(""x"")","attestation","Failed","True",'
+            '"https://orion.example.com/details/10"\r\n'
+            '"43","APP03","1","V-1","\'\rLead","other","\'\tPassed","True",""\r\n'))
+        self.assertEqual(tool.evaluation_csv([]),
+                         '"NodeID","Node","RuleID","DisplayId","Rule","Kind","Status","Enabled",'
+                         '"DetailsUrl"\r\n')
+
+    def test_timestamp_normalization(self):
+        cases = {
+            "2026-12-07T04:10:59.2959679Z": "2026-12-07T04:10:59.295",
+            "2026-12-07T04:10:59.2959679": "2026-12-07T04:10:59.295",
+            "2026-12-07T04:10:59.2950000": "2026-12-07T04:10:59.295",
+            "2026-12-07T04:10:59.2Z": "2026-12-07T04:10:59.200",
+            "2026-12-07T04:10:59.Z": "2026-12-07T04:10:59.000",
+            "2026-12-07T04:10:59Z": "2026-12-07T04:10:59.000",
+            "2026-12-07T04:10:59": "2026-12-07T04:10:59.000",
+            " 2026-12-07T04:10:59.1 ": "2026-12-07T04:10:59.100",
+            "not a time": "not a time",
+        }
+        # The table the PowerShell suite asserts for ConvertTo-ScmTimestamp, input for
+        # input: the canonical forms, then text of any other shape trimmed and unchanged
+        # (a lowercase z is not the UTC marker the server writes).
+        cases.update({
+            "2026-12-07T04:10:59.": "2026-12-07T04:10:59.000",
+            "  2026-12-07T04:10:59.1Z  ": "2026-12-07T04:10:59.100",
+            "12345": "12345",
+            "2026-12-07T04:10:59.2959679+00:00": "2026-12-07T04:10:59.2959679+00:00",
+            "2026-12-07T04:10:59.2959679z": "2026-12-07T04:10:59.2959679z",
+            "2026-12-07T04:10": "2026-12-07T04:10",
+            "/Date(1796616659295)/": "/Date(1796616659295)/",
+            "  not a time  ": "not a time",
+        })
+        for value, expected in cases.items():
+            self.assertEqual(tool.normalize_swis_time(value), expected, value)
+        for value in (None, "", "  ", "\t"):
+            self.assertIsNone(tool.normalize_swis_time(value))
+        self.assertLess(tool.normalize_swis_time("2026-12-07T04:10:59Z"),
+                        tool.normalize_swis_time("2026-12-07T04:10:59.001"))
+
+    def test_rule_kind_classification(self):
+        rule = [make_rule(1)]
+        generated = tool.xccdf_to_scm_yaml(make_benchmark("K_STIG", rule)).split("  condition: ", 1)[1]
+        self.assertIn('expression: "V-1 reviewed: True"', generated)
+        heuristic = tool.xccdf_to_scm_yaml(make_benchmark("K_STIG", [make_rule(1, check=reg_check())]),
+                                           mode="heuristic").split("  condition: ", 1)[1]
+        template = tool.xccdf_to_scm_yaml(make_benchmark("K_STIG", rule), "_v1", "linux",
+                                          tool.parse_probe_template(PROBE_TEMPLATE))
+        # A --scm-probe-template whose source is !scm.registry still makes attestations.
+        registry_template = tool.xccdf_to_scm_yaml(
+            make_benchmark("K_STIG", rule), "_v1", "windows",
+            tool.parse_probe_template(TEMPLATE_CASES[1])).split("  condition: ", 1)[1]
+        self.assertIn("source: !scm.registry", registry_template)
+        cases = [(REG_CONDITION, "registry"), (heuristic, "registry"),
+                 (SERVER_ATTESTATION, "attestation"), (SERVER_ATTESTATION.replace("\n", "\r\n"), "attestation"),
+                 (generated, "attestation"), (template.split("  condition: ", 1)[1], "attestation"),
+                 (registry_template, "attestation"),
+                 (OTHER_CONDITION, "other"),
+                 ("!matches\nexpression: 'V-1 reviewed: True or later'\n", "other"),
+                 (None, "other")]
+        for condition, kind in cases + RULE_KIND_CASES:
+            self.assertEqual(tool.scm_rule_kind(condition), kind, condition)
+        self.assertEqual(tool.scm_status_key(None), "unknown")
+        self.assertEqual(tool.scm_status_key(" Passed "), "passed")
+
+    def test_argument_validation(self):
+        def options(**values):
+            return argparse.Namespace(**dict(dict(policy_id=None, policy_name=None, node_id=None,
+                                                  wait=600), **values))
+        one_of = "give exactly one of --policy-id or --policy-name"
+        cases = [
+            (options(), one_of),
+            (options(policy_id=1, policy_name="x"), one_of),
+            (options(policy_id=0), "--policy-id must be above 0 (got 0)"),
+            (options(policy_id=-3), "--policy-id must be above 0 (got -3)"),
+            (options(policy_id=1, node_id=[41, 0]), "--node-id must be above 0 (got 0)"),
+            (options(policy_id=1, node_id=list(range(1, 102))),
+             "at most 100 --node-id values per run (got 101)"),
+            (options(policy_id=1, wait=-1), "--wait must be from 0 to 7200 seconds (got -1)"),
+            (options(policy_id=1, wait=7201), "--wait must be from 0 to 7200 seconds (got 7201)"),
+        ]
+        for args, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaises(ValueError) as cm:
+                    tool.evaluate_options(args)
+                self.assertEqual(str(cm.exception), message)
+        self.assertEqual(tool.evaluate_options(options(policy_id=12, node_id=[41, 42, 41], wait=0)),
+                         (12, None, [41, 42], 0))
+        # Duplicates are dropped before the cap is counted.
+        self.assertEqual(tool.evaluate_options(options(policy_name="X", wait=7200,
+                                                       node_id=list(range(1, 101)) + [1])),
+                         (None, "X", list(range(1, 101)), 7200))
+        # Checked before connecting: no token prompt, no server.
+        result = subprocess.run([sys.executable, PY_TOOL, "evaluate", "--host", "orion.example.com",
+                                 "--api-token", "--policy-id", "0", "--log-file",
+                                 os.path.join(self.tmp, "e.log")], capture_output=True, timeout=120,
+                                stdin=subprocess.DEVNULL)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"error: --policy-id must be above 0 (got 0)", result.stderr)
+
+    def test_reads_stay_inside_the_security_boundary(self):
+        forbidden = ("ElementContents", "ElementMetadata", "PolledElements", "StatusDescription",
+                     "ErrorMessage", "ErrorDescription", "*")
+        queries = [value for name, value in vars(tool).items()
+                   if name.startswith("EVAL_") and isinstance(value, str)]
+        self.assertEqual(len(queries), 12)
+        fake = eval_server()
+        fake.scm_last[(12, "42")] = [FakeSwis.NO_ROW, "2026-12-07T04:12:00Z"]
+        fake.scm_errors[(12, "42")] = [{"ErrorTypeTitle": "Evaluation failed", "N": 1}]
+        fake.scm_polling[42] = [{"Type": 2, "Message": None}]
+        clock = FakeClock()
+        result = tool.evaluate_scm_policy(fake, policy_id=12, node_ids=[41, 42], log=None,
+                                          sleep=clock.sleep, clock=clock, interval=30)
+        self.assertEqual(result["unfinished"], [])
+        with self.assertRaises(tool.SwisError):
+            tool.resolve_scm_policy(fake, policy_name="Windows Server 2022 STI")
+        # A full assignment list adds the one-node and count reads.
+        fake.scm_assigned[12] = [str(n) for n in range(101, 251)] + ["41", "42"]
+        fake.scm_nodes.update({n: (f"N{n}", "Windows 2022 Server", "Agent") for n in range(101, 201)})
+        tool.evaluate_scm_policy(fake, policy_id=12, node_ids=[42], dry_run=True, log=None)
+        tool.evaluate_scm_policy(fake, policy_id=12, dry_run=True, log=None)
+        sent = [c[1] for c in fake.calls if c[0] == "query"]
+        self.assertIn(tool.EVAL_ASSIGNED_ONE, sent)
+        self.assertIn(tool.EVAL_ASSIGNED_COUNT, sent)
+        for swql in queries + sent:
+            for word in forbidden:
+                self.assertNotIn(word, swql)
+        self.assertTrue(set(sent) <= set(queries), set(sent) - set(queries))
+
+    # -- review fixes (C1, C6, C7, C8) ---------------------------------------------------
+
+    @staticmethod
+    def many_assigned(count):
+        """Policy 12 assigned to agent nodes 1..count, listed in NodeID order; the fake's
+        TOP 100 list query returns only the first 100 of them, as the server does."""
+        fake = eval_server()
+        fake.scm_nodes.update({n: (f"N{n}", "Windows 2022 Server", "Agent")
+                               for n in range(1, count + 2)})
+        fake.scm_assigned = {12: [str(n) for n in range(1, count + 1)]}
+        return fake
+
+    TOO_MANY = ("warning: PolicyID 12 is assigned to {} nodes; evaluate works on at most 100 per "
+                "run, so it takes the first 100 the server lists. Pass --node-id to choose them.")
+
+    def test_node_outside_a_full_assignment_list_is_checked_on_its_own(self):
+        fake = self.many_assigned(150)
+        lines, log = capture()
+        tool.evaluate_scm_policy(fake, policy_id=12, node_ids=[41, 150, 151], wait=0, log=log)
+        # 150 is assigned beyond the first 100 rows; 151 exists and is not assigned.
+        self.assertIn("  node 150 N150 (Windows 2022 Server, Agent): already assigned", lines)
+        self.assertIn("  node 151 N151 (Windows 2022 Server, Agent): will be assigned", lines)
+        self.assertEqual([c[1:] for c in fake.verbs()], [
+            ("AssignToEntity", (12, fake.node_uri(151), None)),
+            ("PollNowAndEvaluate", (12, fake.node_uri(41))),
+            ("PollNowAndEvaluate", (12, fake.node_uri(150))),
+            ("PollNowAndEvaluate", (12, fake.node_uri(151)))])
+        # Only the nodes outside the list are read on their own; no count for --node-id.
+        self.assertEqual([c[2] for c in self.queries(fake, tool.EVAL_ASSIGNED_ONE)],
+                         [{"p": 12, "n": "150"}, {"p": 12, "n": "151"}])
+        self.assertEqual(self.queries(fake, tool.EVAL_ASSIGNED_COUNT), [])
+        self.assertFalse([line for line in lines if line.startswith("warning:")])
+        # --no-poll reads node 150 instead of skipping it as unassigned.
+        fake = self.many_assigned(150)
+        lines, log = capture()
+        result = tool.evaluate_scm_policy(fake, policy_id=12, node_ids=[150], no_poll=True, log=log)
+        self.assertEqual([n["id"] for n in result["nodes"]], [150])
+        self.assertEqual(lines[:2], [
+            "reading the current results of SCM policy \"Windows Server 2022 STIG_v1\" (PolicyID 12) "
+            "on 1 node(s)",
+            "  node 150 N150 (Windows 2022 Server, Agent)"])
+        self.assertNotIn("not assigned to this policy", "\n".join(lines))
+        self.assertEqual(fake.verbs(), [])
+        # A list that is not full is complete: an unassigned node costs no extra read.
+        fake = eval_server()
+        tool.evaluate_scm_policy(fake, policy_id=12, node_ids=[43], dry_run=True, log=None)
+        self.assertEqual(self.queries(fake, tool.EVAL_ASSIGNED_ONE), [])
+
+    def test_default_targets_beyond_the_first_100_warn_with_the_count(self):
+        fake = self.many_assigned(150)
+        lines, log = capture()
+        with mock.patch.object(tool, "log_event", wraps=tool.log_event) as log_event:
+            result = tool.evaluate_scm_policy(fake, policy_id=12, dry_run=True, log=log)
+        self.assertEqual(lines[:2], [
+            self.TOO_MANY.format(150),
+            "evaluating SCM policy \"Windows Server 2022 STIG_v1\" (PolicyID 12) on 100 node(s)"])
+        self.assertIn(mock.call("scm", self.TOO_MANY.format(150), "warn"), log_event.call_args_list)
+        self.assertEqual([n["id"] for n in result["nodes"]], list(range(1, 101)))
+        # The count is read once, after the assignments and before the first node lookup.
+        sent = [c[1] for c in fake.calls if c[0] == "query"]
+        self.assertEqual(sent.count(tool.EVAL_ASSIGNED_COUNT), 1)
+        self.assertEqual(sent.index(tool.EVAL_ASSIGNED_COUNT), sent.index(tool.EVAL_ASSIGNED) + 1)
+        self.assertLess(sent.index(tool.EVAL_ASSIGNED_COUNT), sent.index(tool.EVAL_NODE))
+        self.assertEqual(self.queries(fake, tool.EVAL_ASSIGNED_ONE), [])
+        # No count back (no row, or a null count) still warns.
+        for missing in (FakeSwis.NO_ROW, None):
+            fake = self.many_assigned(150)
+            fake.scm_count[12] = missing
+            lines, log = capture()
+            tool.evaluate_scm_policy(fake, policy_id=12, dry_run=True, log=log)
+            self.assertEqual(lines[0], self.TOO_MANY.format("more than 100"))
+        # Exactly 100: the list is full, so the count is read, and it says nothing is left
+        # out. Fewer than 100: the list is complete and nothing is counted.
+        for count, counted in ((100, 1), (99, 0)):
+            fake = self.many_assigned(count)
+            lines, log = capture()
+            result = tool.evaluate_scm_policy(fake, policy_id=12, dry_run=True, log=log)
+            self.assertFalse([line for line in lines if line.startswith("warning:")], count)
+            self.assertEqual(len(self.queries(fake, tool.EVAL_ASSIGNED_COUNT)), counted, count)
+            self.assertEqual(len(result["nodes"]), count)
+
+    def test_missing_node_fields_render_the_same_way(self):
+        fake = eval_server()
+        fake.scm_nodes[44] = (None, None, None)
+        fake.scm_rows[(12, "44")] = [eval_row(1, "Passed", REG_CONDITION)]
+        fake.scm_polling[44] = [{"Type": None, "Message": None}]
+        path = os.path.join(self.tmp, "none.csv")
+        lines, log = capture()
+        result = tool.evaluate_scm_policy(fake, policy_id=12, node_ids=[44], wait=0, csv_path=path,
+                                          log=log)
+        self.assertEqual(lines, [
+            "warning: node 44 (no caption) is polled over (none), not by an agent; on the server "
+            "this tool was checked against, SCM left such nodes Unknown with the polling error "
+            "\"Agent missing\"",
+            "evaluating SCM policy \"Windows Server 2022 STIG_v1\" (PolicyID 12) on 1 node(s)",
+            "  node 44 (no caption) ((none), (none)): will be assigned",
+            "assigned PolicyID 12 to node 44 (no caption)",
+            "started the evaluation on node 44 (no caption)",
+            "not waiting (--wait 0): the results below are from the previous evaluation, if any",
+            "node 44 (no caption): 1 passed, 0 failed, 0 unknown of 1 rule(s), evaluated "
+            "2026-12-07 04:13:59.100 (server time)",
+            "  registry checks: 1 passed, 0 failed, 0 unknown",
+            "  SCM polling error on this node: type (none)",
+            "SCM policy \"Windows Server 2022 STIG_v1\": 1 node(s); 1 passed, 0 failed, 0 unknown",
+            f"wrote {path}: 1 rule result(s)"])
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read().split(b"\r\n")[1],
+                             b'"44","(no caption)","1","V-1","Rule 1","registry","Passed","True",'
+                             b'"https://orion.example.com/details/1"')
+        # The raw values are kept for the logic.
+        node = result["nodes"][0]
+        self.assertEqual((node["machine_type"], node["subtype"]), (None, None))
+        # Empty text reads the same as null.
+        fake.scm_nodes[45] = ("", "", "")
+        node = tool.scm_eval_node(fake, 45, {})
+        self.assertEqual((node["caption"], node["machine_type"], node["subtype"]),
+                         ("(no caption)", "", ""))
+        lines, _statuses, _kinds = tool.scm_result_lines(node, [],
+                                                         polling=[{"Type": "", "Message": ""}])
+        self.assertEqual(lines[-1], "  SCM polling error on this node: type (none)")
+        lines, log = capture()
+        tool.evaluate_scm_policy(fake, policy_id=12, node_ids=[45], dry_run=True, log=log)
+        self.assertTrue(lines[0].startswith("warning: node 45 (no caption) is polled over (none), "
+                                            "not by an agent"), lines[0])
+        self.assertEqual(lines[2], "  node 45 (no caption) ((none), (none)): will be assigned")
+
+    def test_other_statuses_keep_the_server_name(self):
+        node = {"id": 41, "caption": "WEB01"}
+        statuses = {1: "Failed", 2: "NotApplicable", 3: "ERROR", 4: "error", 5: "Passed"}
+        # Out of RuleID order on purpose: the name shown is the first in RuleID order.
+        rows = [eval_row(i, statuses[i], REG_CONDITION) for i in (4, 1, 5, 3, 2)]
+        lines, counts, _kinds = tool.scm_result_lines(node, rows)
+        self.assertEqual(lines[0], "node 41 WEB01: 1 passed, 1 failed, 0 unknown, 2 ERROR, "
+                                   "1 NotApplicable of 5 rule(s), evaluated 2026-12-07 04:13:59.100 "
+                                   "(server time)")
+        self.assertEqual((counts["passed"], counts["failed"], counts["unknown"]), (1, 1, 0))
+        # Passed, failed and unknown match in any case after trimming; no status is unknown.
+        rows = [eval_row(1, "PASSED", REG_CONDITION), eval_row(2, " failed ", REG_CONDITION),
+                eval_row(3, "UNKNOWN", REG_CONDITION), eval_row(4, "", REG_CONDITION),
+                eval_row(5, " NotApplicable ", REG_CONDITION), eval_row(6, None, REG_CONDITION)]
+        lines, _counts, kinds = tool.scm_result_lines(node, rows)
+        self.assertTrue(lines[0].startswith("node 41 WEB01: 1 passed, 1 failed, 3 unknown, "
+                                            "1 NotApplicable of 6 rule(s), "), lines[0])
+        self.assertEqual(kinds["registry"], {"rules": 6, "passed": 1, "failed": 1, "unknown": 3})
+        # The CSV keeps the raw StatusName.
+        csv_rows = tool.evaluation_csv([(node, [eval_row(4, "error", REG_CONDITION),
+                                                eval_row(3, "ERROR", REG_CONDITION)])]).split("\r\n")
+        self.assertEqual([row.split(",")[6] for row in csv_rows[1:3]], ['"ERROR"', '"error"'])
+
+    def test_elapsed_seconds_are_truncated(self):
+        clock = FakeClock()
+
+        def slow_sleep(seconds):
+            clock.sleep(seconds)
+            clock.now += 0.6        # the reads after each sleep take time too
+
+        fake = eval_server()
+        lines, log = capture()
+        tool.evaluate_scm_policy(fake, policy_id=12, log=log, sleep=slow_sleep, clock=clock,
+                                 interval=30)
+        self.assertEqual([line for line in lines if "node(s) evaluated" in line],
+                         ["  0/1 node(s) evaluated (30 s)", "  1/1 node(s) evaluated (61 s)"])
+        # The last check of a run that times out never shows more than --wait.
+        fake = eval_server()
+        fake.scm_last[(12, "41")] = ["2026-12-07T04:10:59.2959679Z"]
+        clock = FakeClock()
+        lines, log = capture()
+        result = tool.evaluate_scm_policy(fake, policy_id=12, wait=45, log=log, sleep=slow_sleep,
+                                          clock=clock, interval=30)
+        self.assertEqual([line for line in lines if "node(s) evaluated" in line],
+                         ["  0/1 node(s) evaluated (30 s)", "  0/1 node(s) evaluated (45 s)"])
+        self.assertEqual([n["id"] for n in result["unfinished"]], [41])
 
 
 # ---------------------------------------------------------------------------
