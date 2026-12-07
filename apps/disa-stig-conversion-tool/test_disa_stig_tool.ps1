@@ -56,7 +56,7 @@ if ($ParityJson) {
             $c.folder ([bool]$c.enabled) $c.configType $a.Suffix
         [void]$fileResults.Add([ordered]@{
             reports = @($reports)
-            scm     = @($benches | ForEach-Object { ConvertTo-ScmPolicyYaml $_ $a.Suffix $a.Family $a.Template })
+            scm     = @($benches | ForEach-Object { ConvertTo-ScmPolicyYaml $_ $a.Suffix $a.Family $a.Template ([string]$c.mode) })
             scmIds  = @($benches | ForEach-Object { Get-ScmPolicyUniqueId $_ $a.Suffix })
         })
     }
@@ -67,7 +67,7 @@ if ($ParityJson) {
         $reports = New-NcmReports $benches $c.baseName $c.where $c.mode $c.folder ([bool]$c.enabled) $c.configType $a.Suffix
         [void]$memResults.Add([ordered]@{
             reports = @($reports)
-            scm     = @($benches | ForEach-Object { ConvertTo-ScmPolicyYaml $_ $a.Suffix $a.Family $a.Template })
+            scm     = @($benches | ForEach-Object { ConvertTo-ScmPolicyYaml $_ $a.Suffix $a.Family $a.Template ([string]$c.mode) })
             scmIds  = @($benches | ForEach-Object { Get-ScmPolicyUniqueId $_ $a.Suffix })
         })
     }
@@ -204,6 +204,34 @@ try {
     Assert-True (@($swisText -split "`n" | Where-Object { $_ -and $_ -cnotmatch $lineRe }).Count -eq 0) 'debug lines match the contract too'
     Set-Item -Path function:Invoke-SwisRest -Value $realRest
 
+    # --- 2b1. a one-row answer stays readable (StrictMode 2, Windows PowerShell 5.1)
+    # Invoke-SwisQuery's one-row array leaves the function as the bare row, and a row read
+    # from SWIS JSON is a PSCustomObject, which has no .Count under StrictMode 2. The
+    # connection check and the SCM import's read-back once called .Count on it, so every
+    # live -Evaluate stopped at "The property 'Count' cannot be found on this object". The
+    # stubs further down return hashtables, whose .Count is their key count, so they could
+    # not catch it; this stub answers at the REST layer with the objects the server sends.
+    $script:OneRowCalls = New-Object System.Collections.ArrayList
+    function Invoke-SwisRest($Conn, [string]$Method, [string]$RestPath, $Body) {
+        if ($RestPath -ne 'Query') { [void]$script:OneRowCalls.Add($RestPath); return 77 }
+        [void]$script:OneRowCalls.Add($Body.query)
+        $row = $null
+        if ($Body.query -like '*EngineVersion*') { $row = [pscustomobject]@{ EngineVersion = '2026.4.1.4002' } }
+        elseif ($Body.query -like '*COUNT(FullName)*') { $row = [pscustomobject]@{ C = 12 } }
+        elseif ($Body.query -like '*COUNT(RuleID)*') { $row = [pscustomobject]@{ N = 3 } }
+        if ($null -eq $row) { return [pscustomobject]@{ results = @() } }
+        return [pscustomobject]@{ results = @($row) }
+    }
+    $oneRow = Test-SwisConnection $conn
+    Assert-Equal 'green' $oneRow.Status 'one-row answers: the connection check reads the version and both module counts'
+    Assert-Equal 'connected - platform 2026.4.1.4002; NCM present, SCM policy engine present' $oneRow.Detail 'one-row answers: the connection detail names the platform'
+    $oneYaml = "!policy`nname: 'One Row Policy'`nuniqueId: 0f6c2b1e-5d8a-4a7e-9a51-3c1d2e4f5a6b`npluginName: SCM`nrules:`n- displayId: V-1`n"
+    $oneImport = Import-ScmPolicyYaml $conn $oneYaml $null
+    Assert-Equal 3 $oneImport.Rules 'one-row answers: the SCM import reads the stored rule count back'
+    Assert-Equal 77 $oneImport.PolicyId 'one-row answers: the SCM import returns the PolicyID ImportPolicy gave'
+    Assert-True (@($script:OneRowCalls | Where-Object { $_ -like 'Invoke/Orion.PolicyEngine.Policy/ImportPolicy' }).Count -eq 1) 'one-row answers: ImportPolicy is called once'
+    Set-Item -Path function:Invoke-SwisRest -Value $realRest
+
     # --- 2b2. API token auth (2026.4+): bearer header, exclusivity, redaction --
     # The same rules test_disa_stig_tool.py checks on SwisClient and auth_mode().
     Assert-Equal 'token' (Resolve-CliAuthMode $true '' $false) 'auth mode: -ApiToken alone is token'
@@ -290,6 +318,10 @@ try {
     Assert-Equal (Get-DeterministicGuid 'stig2ncm-policy:Untitled Benchmark_v1') (Get-NcmPolicyId $noId) 'NCM PolicyId falls back to the title'
     Assert-Equal (Get-DeterministicGuid 'stig2ncm-scm:Cisco_IOS_Router_NDM_STIG_v1') (Get-ScmPolicyUniqueId $withId) 'SCM uniqueId seeds on the benchmark id and _v1'
     Assert-Equal (Get-DeterministicGuid 'stig2ncm-scm:Untitled Benchmark_v2') (Get-ScmPolicyUniqueId $noId '_v2') 'SCM uniqueId falls back to the title, with the suffix'
+    $scapId = @{ BenchmarkId = 'Cisco_IOS_Router_NDM_STIG'; Title = 'Cisco IOS Router NDM'; Edition = 'scap' }
+    Assert-Equal (Get-DeterministicGuid 'stig2ncm-scm-scap:Cisco_IOS_Router_NDM_STIG_v1') (Get-ScmPolicyUniqueId $scapId) 'a SCAP Benchmark edition takes its own SCM policy seed'
+    Assert-Equal (Get-DeterministicGuid 'stig2ncm-scm-scap-rule:SV-1r1_rule_v1') (Get-ScmRuleUniqueId @{ RuleId = 'SV-1r1_rule' } '_v1' $true) 'and its own SCM rule seed'
+    Assert-Equal (Get-DeterministicGuid 'stig2ncm-scm-rule:SV-1r1_rule_v1') (Get-ScmRuleUniqueId @{ RuleId = 'SV-1r1_rule' }) 'a manual STIG rule keeps the earlier seed'
     Assert-True ((Get-NcmPolicyId $withId) -ne (Get-DeterministicGuid 'stig2ncm-policy:Cisco_IOS_Router_NDM_STIGCisco IOS Router NDM')) 'old id+title seed is no longer used'
     Assert-True ((Get-NcmPolicyId $withId) -ne (Get-DeterministicGuid 'stig2ncm-policy:Cisco_IOS_Router_NDM_STIG')) 'the pre-2.0.0 unsuffixed seed is no longer used'
 
@@ -321,6 +353,35 @@ try {
     $mkBench = { param($id, $title) @{ BenchmarkId = $id; Title = $title; Source = "$id-xccdf.xml"; Version = '1'; Release = 'R'; StatusDate = ''; Edition = 'manual'; Rules = @() } }
     $xe = Resolve-NcmScope @(& $mkBench 'Cisco_IOS_XE_Router_NDM_STIG' 'Cisco IOS XE Router NDM') 'U_Cisco_IOS-XE_Router_Y26M07_STIG.zip' 'auto' '' ''
     Assert-Equal "(Vendor = 'Cisco' AND MachineType LIKE '%IOS-XE%')" $xe.Where 'Cisco IOS XE scope adds the MachineType pattern'
+    # 2.3.0: SCM registry checks, drafted only in heuristic mode from one exact HKLM REG_DWORD value.
+    $regText = "If not configured, this is a finding:`r`n`r`nRegistry Hive: HKEY_LOCAL_MACHINE `r`nRegistry Path: \SOFTWARE\Policies\Test\`r`n`r`nValue Name: TestValue`r`n`r`nValue Type: REG_DWORD`r`nValue: 0x00000001 (1)`r`n"
+    $rc = Get-ScmRegistryCheck $regText
+    Assert-True ($rc -and $rc.Key -ceq 'HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Test\' -and $rc.Name -ceq 'TestValue' -and $rc.Expected -eq 1 -and -not $rc.AllowMissing) 'a single exact DWORD becomes a registry check'
+    $rcMissing = Get-ScmRegistryCheck ($regText.Replace('0x00000001 (1)', '0 (or if the Value Name does not exist)'))
+    Assert-True ($rcMissing -and $rcMissing.Expected -eq 0 -and $rcMissing.AllowMissing) 'a value that may be missing is recognized'
+    Assert-True ($null -eq (Get-ScmRegistryCheck ($regText.Replace('0x00000001 (1)', '0x00000001 (1) (or greater)')))) 'a range stays an attestation'
+    Assert-True ($null -eq (Get-ScmRegistryCheck ($regText.Replace('HKEY_LOCAL_MACHINE', 'HKEY_CURRENT_USER')))) 'HKEY_CURRENT_USER stays an attestation'
+    Assert-True ($null -eq (Get-ScmRegistryCheck ($regText.Replace('TestValue', 'Bad$(x)')))) 'a value name outside the allow-list stays an attestation'
+    Assert-True ($null -eq (Get-ScmRegistryCheck ($regText + "Value Name: Second`r`nValue: 1`r`n"))) 'two values stay an attestation'
+    Assert-True ($null -eq (Get-ScmRegistryCheck ("It is NA for other systems.`r`n" + $regText))) 'an NA clause stays an attestation'
+    Assert-True ($null -eq (Get-ScmRegistryCheck ("This is not applicable for Domain Controllers.`r`n" + $regText))) 'a not applicable clause stays an attestation'
+    Assert-True ($null -ne (Get-ScmRegistryCheck ("Verify the NAS and DNA settings.`r`n" + $regText))) 'NA inside a longer word is not an applicability clause'
+    $regBench = @{ BenchmarkId = 'Reg_STIG'; Title = 'Reg STIG'; Source = 'reg-xccdf.xml'; Version = '1'; Release = 'R'; StatusDate = ''; Edition = 'manual'
+                   Rules = @(@{ VulnId = 'V-41'; RuleId = 'SV-41r1_rule'; StigId = 'T-41'; Severity = 'medium'; Title = 'Reg rule'; Discussion = 'd'; CheckContent = $regText; OvalRef = ''; FixText = 'f'; Ccis = @() },
+                             @{ VulnId = 'V-42'; RuleId = 'SV-42r1_rule'; StigId = 'T-42'; Severity = 'medium'; Title = 'Manual rule'; Discussion = 'd'; CheckContent = 'Verify it by hand.'; OvalRef = ''; FixText = 'f'; Ccis = @() }) }
+    $regManual = ConvertTo-ScmPolicyYaml $regBench
+    Assert-True (-not $regManual.Contains('!scm.registry')) 'manual mode drafts no registry check'
+    $regYaml = ConvertTo-ScmPolicyYaml $regBench '_v1' 'windows' $null 'heuristic'
+    Assert-True ($regYaml.Contains("  condition: !equals`n    expected: 1`n    source: !scm.registry`n      key: `"HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Test\\`"`n      name: `"TestValue`"`n")) 'heuristic mode writes the registry condition'
+    Assert-True ($regYaml.Contains('1 of 2 rules read one registry value') -and $regYaml.Contains("V-42 reviewed: False")) 'the policy says how many rules are registry checks and keeps the rest as attestations'
+    Assert-True (-not (ConvertTo-ScmPolicyYaml $regBench '_v1' 'linux' $null 'heuristic').Contains('!scm.registry')) 'a Linux policy drafts no registry check'
+    # 2.2.1: classic IOS carries no MachineType pattern (a live 2026.4.1 server reports the
+    # hardware model there), so the scope is the vendor alone and -MachineType narrows it.
+    $ios = Resolve-NcmScope @(& $mkBench 'Cisco_IOS_Router_NDM_STIG' 'Cisco IOS Router NDM') 'U_Cisco_IOS_Router_Y26M10_STIG.zip' 'auto' '' ''
+    Assert-Equal "(Vendor = 'Cisco')" $ios.Where 'classic Cisco IOS scope is Vendor only'
+    Assert-True ($ios.Platform -eq 'IOS' -and -not $ios.MachineType) 'classic IOS keeps its platform and has no MachineType pattern'
+    $iosNarrow = Resolve-NcmScope @(& $mkBench 'Cisco_IOS_Router_NDM_STIG' 'Cisco IOS Router NDM') 'U_Cisco_IOS_Router_Y26M10_STIG.zip' 'auto' '' 'Cisco 19%'
+    Assert-Equal "(Vendor = 'Cisco' AND MachineType LIKE 'Cisco 19%')" $iosNarrow.Where '-MachineType narrows a classic IOS scope'
     $sel = New-NodeSelectionString $xe.Where
     Assert-True ($sel.Contains('<SelectedValue>Cisco</SelectedValue>') -and -not $sel.Substring(0, $sel.IndexOf('SQL:')).Contains('MachineType')) 'the picker stays Vendor-only'
     $jun = Resolve-NcmScope @(& $mkBench 'Juniper_SRX_STIG' 'Juniper SRX SG NDM') 'U_Juniper_SRX.zip' 'auto' '' ''
@@ -1140,6 +1201,703 @@ try {
         Assert-True ((New-PinCheck '').Matches($cert) -eq $false) 'an empty pin refuses everything'
         Assert-True ((New-PinCheck ($thumb -replace '(..)(?!$)', '$1:')).Matches($cert)) 'colon-separated fingerprints are accepted'
     }
+
+    # --- 14. 2.4.0: import hint, rule mode, route note, SCM node query, count split
+    Assert-Equal '2.4.0' $script:ToolVersion 'tool version is 2.4.0'
+    $hintDefaults = @{ Target = 'auto'; Name = ''; Grouping = 'DISA STIG'; NodeWhere = 'auto'; Vendor = ''; MachineType = ''; Suffix = '_v1'
+                       ScmProbeTemplate = ''; ConfigType = 'Any'; Mode = 'manual'; PatternDrafts = ''; ImportDisabled = $false; WritePatternDrafts = 'drafts.json' }
+    Assert-Equal ".\disa_stig_tool.ps1 -Path 'C:\stig\U_MS_Windows_Server_2022_STIG.zip' -Server <server> -ApiToken" `
+        (Get-ImportHint 'C:\stig\U_MS_Windows_Server_2022_STIG.zip' $hintDefaults) 'a default run hints the path and the connection only'
+    $hintAll = @{ Target = 'network'; Name = "Core's report"; Grouping = 'DISA STIG/Core'; NodeWhere = "(Vendor = 'Cisco')"; Vendor = ''
+                  MachineType = ''; Suffix = '_v2'; ScmProbeTemplate = 'probe.yaml'; ConfigType = 'Running'; Mode = 'heuristic'
+                  PatternDrafts = 'C:\My Drafts\d.json'; ImportDisabled = $true; WritePatternDrafts = 'out.json' }
+    Assert-Equal (".\disa_stig_tool.ps1 -Path 'C:\stig\a b.zip' -Target network -Name 'Core''s report' -Grouping 'DISA STIG/Core' " +
+                  "-NodeWhere '(Vendor = ''Cisco'')' -Suffix _v2 -ScmProbeTemplate probe.yaml -ConfigType Running -Mode heuristic " +
+                  "-PatternDrafts 'C:\My Drafts\d.json' -ImportDisabled -Server <server> -ApiToken") `
+        (Get-ImportHint 'C:\stig\a b.zip' $hintAll) 'the hint repeats every non-default option in order, quoted as needed, and never -WritePatternDrafts'
+    $hintVendor = $hintDefaults.Clone(); $hintVendor.Vendor = 'Cisco'; $hintVendor.MachineType = 'Cisco 19%'
+    Assert-Equal ".\disa_stig_tool.ps1 -Path 'x.xml' -Vendor Cisco -MachineType 'Cisco 19%' -Server <server> -ApiToken" `
+        (Get-ImportHint 'x.xml' $hintVendor) 'vendor and MachineType are repeated'
+    Assert-Equal "'-x'" (Format-HintValue '-x') 'a value that reads as a parameter is quoted'
+    Assert-Equal ("'a" + [char]0x2019 + [char]0x2019 + "b'") (Format-HintValue ('a' + [char]0x2019 + 'b')) 'a typographic quote is doubled inside the quotes'
+
+    Assert-Equal 3 $script:RuleModeChoices.Count 'the GUI offers three rule modes'
+    Assert-Equal 'manual - every rule flags for review (recommended)' $script:RuleModeChoices[0] 'GUI mode entry: manual'
+    Assert-Equal 'heuristic - NCM: draft patterns; Windows SCM: registry checks' $script:RuleModeChoices[1] 'GUI mode entry: heuristic'
+    Assert-Equal 'blocks - NCM: Advanced Config Search; SCM: as manual' $script:RuleModeChoices[2] 'GUI mode entry: blocks'
+    Assert-Equal 'manual,heuristic,blocks' ((@($script:RuleModeChoices | ForEach-Object { Get-RuleModeChoice $_ })) -join ',') 'each GUI entry names its -Mode value'
+    Assert-Equal 'manual' (Get-RuleModeChoice '') 'an empty GUI choice is manual'
+    $toolAst = [System.Management.Automation.Language.Parser]::ParseFile($toolFile, [ref]$null, [ref]$null)
+    $guiAst = $toolAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Show-StigGui' }, $true)
+    foreach ($call in @('Write-ScmPolicyFile', 'Import-ScmBenchmark', 'New-NcmReports')) {
+        $sites = @($guiAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq $call }, $true))
+        Assert-True ($sites.Count -gt 0 -and @($sites | Where-Object { $_.Extent.Text -notmatch '\$guiMode\b' }).Count -eq 0) "the GUI passes its rule mode to $call"
+    }
+
+    Assert-Equal '10 rules (3 registry checks, 7 manual-review attestations)' (Format-ScmRuleCount 10 3) 'count text with registry checks'
+    Assert-Equal '5 manual-review rules' (Format-ScmRuleCount 5 0) 'count text without registry checks'
+    Assert-Equal 1 (Get-ScmRegistryChecks $regBench 'windows' 'heuristic').Count 'one helper finds the registry checks'
+    Assert-True ((Get-ScmRegistryChecks $regBench 'windows' 'heuristic').ContainsKey(0)) 'the helper keys checks by rule index'
+    Assert-Equal 0 (Get-ScmRegistryChecks $regBench 'windows' 'manual').Count 'manual mode has no registry checks'
+    Assert-Equal 0 (Get-ScmRegistryChecks $regBench 'linux' 'heuristic').Count 'a Linux policy has no registry checks'
+    $splitLines = Get-ScmImportSummary @(@{ Name = 'Win'; PolicyId = 9; Rules = 2; Checks = 1 }, @{ Name = 'Old'; PolicyId = $null; Rules = 5 })
+    Assert-Equal 'SCM policy "Win" (PolicyID 9) - 2 rules (1 registry checks, 1 manual-review attestations) defined' $splitLines[0] 'an import summary line states the split'
+    Assert-Equal 'SCM policy "Old" - 5 rules defined' $splitLines[1] 'a ready-made policy keeps "N rules"'
+    # The totals mirror Python scm_import_summary for the same entries (review fix C11): the
+    # split only when every entry has Checks, the manual-review wording when none is a check.
+    Assert-Equal 'SCM totals: 2 policy(ies), 7 rule(s) imported' $splitLines[-1] 'a total that includes a ready-made policy keeps the plain count'
+    $manualLines = Get-ScmImportSummary @(, @{ Name = 'Man'; PolicyId = 4; Rules = 3; Checks = 0 })
+    Assert-Equal 'SCM policy "Man" (PolicyID 4) - 3 manual-review rules defined' $manualLines[0] 'a policy without registry checks says manual-review rules'
+    Assert-Equal 'SCM totals: 1 policy(ies), 3 manual-review rule(s) imported' $manualLines[-1] 'totals without registry checks say manual-review rule(s)'
+    $pyLines = Get-ScmImportSummary @(@{ Name = 'A'; PolicyId = 1; Rules = 10; Checks = 4 }, @{ Name = 'B'; PolicyId = 2; Rules = 5; Checks = 0 })
+    Assert-Equal ('SCM policy "A" (PolicyID 1) - 10 rules (4 registry checks, 6 manual-review attestations) defined|' +
+                  'SCM policy "B" (PolicyID 2) - 5 manual-review rules defined|' +
+                  'SCM totals: 2 policy(ies), 15 rule(s) (4 registry checks, 11 manual-review attestations) imported') ($pyLines -join '|') 'the totals state the split when every policy was converted'
+    Assert-Equal 'SCM totals: 1 policy(ies), 3 manual-review rule(s) written' (Get-ScmImportSummary @(, @{ Name = 'A'; PolicyId = $null; Rules = 3; Checks = 0 }) 'written')[-1] 'offline totals without registry checks'
+    Assert-Equal 'SCM totals: 2 policy(ies), 22 rule(s) imported' (Get-ScmImportSummary @(@{ Name = 'P'; PolicyId = 7; Rules = 12 }, @{ Name = 'A'; PolicyId = 1; Rules = 10; Checks = 4 }))[-1] 'a ready-made policy first keeps the plain total too'
+    Assert-Equal 'SCM totals: 0 policy(ies), 0 rule(s) imported' (Get-ScmImportSummary @())[-1] 'no entry: the plain total'
+
+    $winOs = $script:ServerOses['windows']
+    $nodeWhereCases = [ordered]@{
+        'Microsoft Windows Server 2022 Security Technical Implementation Guide' = "MachineType LIKE '%Windows%2022%' AND ObjectSubType = 'Agent'"
+        'MICROSOFT WINDOWS SERVER 2019 STIG' = "MachineType LIKE '%Windows%2019%' AND ObjectSubType = 'Agent'"
+        'Microsoft Windows 2012 Server' = "MachineType LIKE '%Windows%2012%' AND ObjectSubType = 'Agent'"
+        'Microsoft Windows 11 Security Technical Implementation Guide' = "MachineType LIKE '%Windows 11%' AND ObjectSubType = 'Agent'"
+        'Microsoft Windows 10 STIG' = "MachineType LIKE '%Windows 10%' AND ObjectSubType = 'Agent'"
+        'Microsoft Windows 100 Future' = "MachineType LIKE '%Windows%' AND ObjectSubType = 'Agent'"
+        'Microsoft IIS 10.0 Server STIG' = "MachineType LIKE '%Windows%' AND ObjectSubType = 'Agent'"
+    }
+    foreach ($title in $nodeWhereCases.Keys) {
+        Assert-Equal $nodeWhereCases[$title] (Get-ScmNodeWhere @{ Title = $title } $winOs) "SCM node query for '$title'"
+    }
+    Assert-Equal "MachineType LIKE '%Red Hat%'" (Get-ScmNodeWhere @{ Title = 'Red Hat Enterprise Linux 9 STIG' } $script:ServerOses['red hat']) 'other families keep their condition'
+    Assert-Equal 'windows' (Get-ScmOsInfo @(@{ Title = 'Microsoft Windows Server 2022 STIG'; Source = 'x.xml' }) 'U_MS_Windows_Server_2022_STIG.zip')[2] 'Get-ScmOsInfo finds the Windows family'
+    Assert-Equal 'unknown' (Get-ScmOsInfo @(@{ Title = 'Something'; Source = 'x.xml' }) 'x.zip')[2] 'Get-ScmOsInfo falls back to the unknown OS'
+    $advice = Get-ScmAssignAdvice @(@{ Title = 'Microsoft Windows Server 2022 STIG' }, @{ Title = 'Windows Server 2022 Defender' }, @{ Title = 'Microsoft Windows 11 STIG' }) $winOs @(@{ PolicyId = 12 }, @{ PolicyId = 13 }, @{ PolicyId = 14 })
+    Assert-Equal 'Assign to your Windows nodes under Settings > SCM Settings > Policies (or Orion.PolicyEngine.Policy.AssignToEntity). Find them with:' $advice[0] 'advice names where to assign'
+    Assert-Equal "  SELECT NodeID, Caption, MachineType, ObjectSubType FROM Orion.Nodes WHERE MachineType LIKE '%Windows%2022%' AND ObjectSubType = 'Agent'" $advice[1] 'advice prints the node query'
+    Assert-Equal "  SELECT NodeID, Caption, MachineType, ObjectSubType FROM Orion.Nodes WHERE MachineType LIKE '%Windows 11%' AND ObjectSubType = 'Agent'" $advice[2] 'one node query per distinct condition'
+    Assert-Equal $script:AgentOnlyNote $advice[3] 'Windows advice says agent nodes only'
+    Assert-Equal 'assign and evaluate with:  .\disa_stig_tool.ps1 -Evaluate -PolicyId 12 -NodeId <NodeID> -Server <server> -ApiToken' $advice[4] 'advice prints the evaluate command per policy'
+    Assert-True ($advice[6].Contains('-PolicyId 14 ') -and $advice[7].StartsWith('SCM evaluates an assigned policy once a day') -and $advice[7].Contains('DisableReason') -and $advice.Count -eq 8) 'advice keeps the daily-evaluation and disabling text last'
+    $linuxAdvice = Get-ScmAssignAdvice @(@{ Title = 'Red Hat Enterprise Linux 9 STIG' }) $script:ServerOses['red hat'] @(@{ PolicyId = 3 })
+    Assert-True (($linuxAdvice -join "`n").Contains("WHERE MachineType LIKE '%Red Hat%'`n") -and -not ($linuxAdvice -join "`n").Contains('agent nodes only')) 'Linux advice has no agent note'
+
+    Assert-True ($null -eq $xe.Note -and $null -eq $iosNarrow.Note -and $null -eq $jun.Note -and $null -eq $over.Note) 'only a vendor-only Cisco platform scope carries a note'
+    Assert-True ($ios.Note.StartsWith("target: NCM - vendor Cisco, platform IOS detected, node scope (Vendor = 'Cisco'): every Cisco node, routers and switches alike") -and
+                 $ios.Note.Contains('-MachineType') -and $ios.Note.Contains('-NodeWhere')) 'the vendor-only note names -MachineType and -NodeWhere'
+    $noteLog.Clear(); Write-ScopeNote $ios $captureLog
+    Assert-True ($noteLog.Count -eq 1 -and $noteLog[0] -eq $ios.Note) 'Write-ScopeNote shows the vendor-only note'
+    $noteLog.Clear(); Write-ScopeNote $xe $captureLog
+    Assert-Equal 0 $noteLog.Count 'Write-ScopeNote is silent for a platform pattern scope'
+    # The GUI shows the note and where to narrow the scope in its window (review fix C14),
+    # the same two lines as Python gui_scope_notice.
+    $guiNotice = Get-GuiScopeNotice $ios
+    Assert-Equal 2 $guiNotice.Count 'the GUI notice of a classic IOS scope has two lines'
+    Assert-Equal $ios.Note $guiNotice[0] 'the GUI notice starts with the route note'
+    Assert-Equal "In this window, type a narrower scope into the NCM node scope box, for example (Vendor = 'Cisco' AND MachineType LIKE 'Cisco 19%')." `
+        $guiNotice[1] 'the GUI notice says where to narrow the scope in the window'
+    Assert-Equal 0 (Get-GuiScopeNotice $xe).Count 'no GUI notice for a scope without a note'
+    Assert-Equal 0 (Get-GuiScopeNotice $iosNarrow).Count 'no GUI notice once -MachineType narrows the scope'
+    $noticeSites = @($guiAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Get-GuiScopeNotice' }, $true))
+    Assert-True ($noticeSites.Count -eq 1 -and -not $guiAst.Extent.Text.Contains('$scope.Note')) 'the GUI shows the scope through Get-GuiScopeNotice'
+    Reset-Fake
+    $noteLog.Clear()
+    $iosScope = @{ Where = "(Vendor = 'Cisco')"; Vendor = 'Cisco'; MachineType = $null; Platform = 'IOS'; Explicit = $false }
+    Assert-Equal 2 (Invoke-ScopePreflight @{} $iosScope $false $captureLog) 'a vendor-only scope counts every vendor node'
+    Assert-True (@($noteLog) -contains "[NCM] Vendor 'Cisco' nodes by MachineType: Cisco IOS Software C2960 (1); Cisco IOS-XE C9300 (1)") 'a vendor-only scope prints the MachineType sample'
+    $noteLog.Clear()
+    [void](Invoke-ScopePreflight @{} $xeScope $false $captureLog)
+    Assert-True (-not (@($noteLog) -join "`n").Contains('nodes by MachineType')) 'a MachineType scope keeps the sample in the log'
+
+    $toolHelp = Get-Help $toolFile -Full
+    $helpCode = @($toolHelp.examples.example | ForEach-Object { [string]$_.code }) -join "`n"
+    $helpDescription = (@($toolHelp.description | ForEach-Object { [string]$_.Text }) -join ' ') -replace '\s+', ' '
+    Assert-True ($helpCode.Contains('-Evaluate -PolicyId 12 -NodeId 41 -Server orion.example.com -ApiToken') -and $helpCode.Contains('-Evaluate -PolicyName')) 'the help examples show -Evaluate'
+    Assert-True ($helpDescription.Contains('-Evaluate (SCM) assigns an imported policy (-PolicyId or -PolicyName) to nodes')) 'the help describes -Evaluate'
+    # Windows PowerShell and pwsh 7 split an example between code and remarks differently,
+    # so the example text is read from both.
+    $helpExamples = (@($toolHelp.examples.example | ForEach-Object {
+        [string]$_.code; @($_.remarks) | ForEach-Object { [string]$_.Text } }) -join ' ') -replace '\s+', ' '
+    Assert-True ($helpDescription.Contains('(-NodeId; default: the nodes the policy is already assigned to, up to 100)')) 'the help description gives the -NodeId default with its limit of 100'
+    Assert-True ($helpExamples.Contains('the nodes the policy (its exact name) is already assigned to, up to 100,')) 'the -NoPoll help example gives the limit of 100'
+    Assert-True (-not ($helpDescription + ' ' + $helpExamples).Contains('every node')) 'the help no longer says every node'
+    $Path = @(Join-Path $scratch 'missing-xccdf.xml')
+    try { Invoke-CliRun; $usage = '(no exception)' } catch { $usage = $_.Exception.Message }
+    $Path = $null
+    Assert-True ($usage.Contains('-Evaluate -PolicyId <id> -Server <host> ...  assign, evaluate and report an SCM policy')) 'the file-not-found usage names -Evaluate'
+
+    # The CLI end to end, in a child process: -Convert prints the import hint and the
+    # count split; a vendor-only NCM scope shows its note; -Test refuses SCM and points at
+    # -Evaluate; -Evaluate checks its arguments before connecting.
+    $psExe = (Get-Process -Id $PID).Path
+    function Invoke-ToolProcess([string[]]$ToolArgs) {
+        $ErrorActionPreference = 'Continue'
+        $lines = & $psExe -NoProfile -ExecutionPolicy Bypass -File $toolFile @ToolArgs 2>&1 |
+            ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ } }
+        return @{ Code = $LASTEXITCODE; Text = (@($lines) -join "`n") }
+    }
+    function New-TestXccdf([string]$Title, [string]$Id, $Rules) {
+        $groups = foreach ($r in $Rules) {
+            "  <Group id=`"$($r[0])`"><title>SRG-OS-000001</title><Rule id=`"S$($r[0])r1_rule`" severity=`"medium`"><version>T-$($r[0])</version>" +
+            "<title>$($r[1])</title><description>&lt;VulnDiscussion&gt;Why.&lt;/VulnDiscussion&gt;</description>" +
+            "<ident system=`"http://cyber.mil/cci`">CCI-000001</ident><fixtext fixref=`"F-1`">Fix it.</fixtext>" +
+            "<check system=`"C-1`"><check-content>$([System.Security.SecurityElement]::Escape($r[2]))</check-content></check></Rule></Group>"
+        }
+        return ("<?xml version=`"1.0`" encoding=`"UTF-8`"?>`n<Benchmark xmlns=`"http://checklists.nist.gov/xccdf/1.1`" id=`"$Id`" xml:lang=`"en`">`n" +
+            "  <status date=`"2026-07-01`">accepted</status>`n  <title>$Title</title>`n" +
+            "  <plain-text id=`"release-info`">Release: 1 Benchmark Date: 01 Jul 2026</plain-text>`n  <version>2</version>`n" +
+            ($groups -join "`n") + "`n</Benchmark>`n")
+    }
+    $cliDir = Join-Path $scratch 'cli'
+    [void](New-Item -ItemType Directory -Path $cliDir)
+    $winXml = Join-Path $cliDir 'U_MS_Windows_Server_2022_STIG_V2R1_Manual-xccdf.xml'
+    [System.IO.File]::WriteAllText($winXml, (New-TestXccdf 'Microsoft Windows Server 2022 Security Technical Implementation Guide' 'MS_Windows_Server_2022_STIG' `
+        @(@('V-41', 'Registry rule', $regText), @('V-42', 'Manual rule', 'Verify it by hand.'))), $utf8)
+    $iosXml = Join-Path $cliDir 'U_Cisco_IOS_Router_NDM_STIG_V3R1_Manual-xccdf.xml'
+    [System.IO.File]::WriteAllText($iosXml, (New-TestXccdf 'Cisco IOS Router NDM Security Technical Implementation Guide' 'Cisco_IOS_Router_NDM_STIG' `
+        @(, @('V-1001', 'Disable the HTTP server', "Review the configuration:`nip http server`nIf it is present, this is a finding."))), $utf8)
+
+    # The messages of a run log, without the timestamp, level and component (38 characters).
+    function Get-LogMessages([string]$LogPath) {
+        return , @([System.IO.File]::ReadAllText($LogPath) -split "`n" | Where-Object { $_.Length -ge 38 } | ForEach-Object { $_.Substring(38) })
+    }
+
+    $cliLog = Join-Path $cliDir 'scm-convert.log'
+    $run = Invoke-ToolProcess @('-Convert', '-Path', $winXml, '-Mode', 'heuristic', '-Suffix', '_v2', '-LogFile', $cliLog)
+    $runLog = [System.IO.File]::ReadAllText($cliLog)
+    Assert-Equal 0 $run.Code 'SCM -Convert exits 0'
+    Assert-True (($run.Text -replace '\r?\n', '') -match '\[SCM\] wrote .+\.scm-policy\.yaml - 2 rules \(1 registry checks, 1 manual-review attestations\)') 'SCM -Convert states the registry check split'
+    # Two lines, as the Python edition prints them (review fix C12).
+    $messages = Get-LogMessages $cliLog
+    $at = [array]::IndexOf($messages, "import with:  .\disa_stig_tool.ps1 -Path '$winXml' -Suffix _v2 -Mode heuristic -Server <server> -ApiToken")
+    Assert-True ($at -ge 0 -and $messages[$at + 1] -ceq '  or through the web console: Settings > SCM Settings > Policies > Import') 'SCM -Convert prints the import hint with this run''s options, then the console route'
+
+    $cliLog = Join-Path $cliDir 'ncm-convert.log'
+    $run = Invoke-ToolProcess @('-Convert', '-Path', $iosXml, '-LogFile', $cliLog)
+    $runLog = [System.IO.File]::ReadAllText($cliLog)
+    Assert-Equal 0 $run.Code 'NCM -Convert exits 0'
+    Assert-True ($runLog -match "WARN  route  target: NCM - vendor Cisco, platform IOS detected, node scope \(Vendor = 'Cisco'\): every Cisco node") 'NCM -Convert shows the vendor-only note'
+    Assert-True (($run.Text -replace '\r?\n', '') -match 'Pass -MachineType with a hardware model') 'the vendor-only note reaches the console'
+    $messages = Get-LogMessages $cliLog
+    $at = [array]::IndexOf($messages, "import via the API with:  .\disa_stig_tool.ps1 -Path '$iosXml' -Server <server> -ApiToken")
+    Assert-True ($at -ge 0 -and $messages[$at + 1] -ceq '  or through the web console: Compliance > Manage Policy Reports > Import') 'NCM -Convert prints the import hint, then the console route'
+
+    # -Test refuses SCM with the Python edition's two messages, before connecting (C13).
+    $cliLog = Join-Path $cliDir 'scm-test.log'
+    $run = Invoke-ToolProcess @('-Test', '-Path', $winXml, '-Server', 'orion.example.com', '-ApiToken', '-LogFile', $cliLog)
+    $runLog = [System.IO.File]::ReadAllText($cliLog)
+    Assert-True ($run.Code -eq 1 -and $runLog.Contains("error: this benchmark routes to SCM, which has no TestRule verb. Force NCM with -Target network if you meant to test it there.`n") -and
+                 -not $runLog.Contains('connecting to')) '-Test refuses a benchmark that routes to SCM and says how to force NCM'
+    $policyFile = @(Get-ChildItem -LiteralPath $cliDir -Filter '*.scm-policy.yaml')[0].FullName
+    $cliLog = Join-Path $cliDir 'scm-policy-test.log'
+    $run = Invoke-ToolProcess @('-Test', '-Path', $policyFile, '-Server', 'orion.example.com', '-ApiToken', '-LogFile', $cliLog)
+    $runLog = [System.IO.File]::ReadAllText($cliLog)
+    Assert-True ($run.Code -eq 1 -and $runLog.Contains("error: rule testing is an NCM feature; for an SCM policy, import it and run -Evaluate (assigns it to nodes, evaluates now and reports the results)`n") -and
+                 -not $runLog.Contains('connecting to')) '-Test refuses an SCM policy file and points at -Evaluate'
+
+    $cliLog = Join-Path $cliDir 'evaluate-args.log'
+    $run = Invoke-ToolProcess @('-Evaluate', '-PolicyId', '12', '-PolicyName', 'x', '-Server', 'orion.example.com', '-ApiToken', '-LogFile', $cliLog)
+    $runLog = [System.IO.File]::ReadAllText($cliLog)
+    Assert-True ($run.Code -eq 1 -and $runLog.Contains('error: give exactly one of -PolicyId or -PolicyName') -and -not $runLog.Contains('connecting to')) '-Evaluate checks its arguments before connecting'
+    $cliLog = Join-Path $cliDir 'evaluate-id0.log'
+    $run = Invoke-ToolProcess @('-Evaluate', '-PolicyId', '0', '-Server', 'orion.example.com', '-ApiToken', '-LogFile', $cliLog)
+    $runLog = [System.IO.File]::ReadAllText($cliLog)
+    Assert-True ($run.Code -eq 1 -and $runLog.Contains('error: -PolicyId must be above 0 (got 0)') -and -not $runLog.Contains('connecting to')) '-Evaluate -PolicyId 0 is refused as a PolicyID, as Python refuses --policy-id 0'
+    # -NodeId 41 42 binds 42 to -Path (position 0); -Evaluate refuses it before connecting (C10).
+    $cliLog = Join-Path $cliDir 'evaluate-path.log'
+    $run = Invoke-ToolProcess @('-Evaluate', '-PolicyId', '12', '-NodeId', '41', '42', '-Server', 'orion.example.com', '-ApiToken', '-LogFile', $cliLog)
+    $runLog = [System.IO.File]::ReadAllText($cliLog)
+    Assert-True ($run.Code -eq 1 -and $runLog.Contains("error: -Evaluate takes no -Path (got '42'); give several NodeIDs as one comma-separated -NodeId value, for example -NodeId 41,42`n") -and
+                 -not $runLog.Contains('connecting to')) '-Evaluate refuses a NodeID that bound to -Path'
+    $Path = @('a.xml', 'b.xml')
+    try { [void](Invoke-CliEvaluate); $pathError = '(no exception)' } catch { $pathError = $_.Exception.Message }
+    $Path = $null
+    Assert-Equal "-Evaluate takes no -Path (got 'a.xml', 'b.xml'); give several NodeIDs as one comma-separated -NodeId value, for example -NodeId 41,42" $pathError '-Evaluate names every -Path value it refuses'
+    # Every parameter that existed before 2.4.0 keeps its position (HEAD of 2.3.0).
+    $headPositions = @('Path', 'Server', 'Port', 'Username', 'Target', 'NodeWhere', 'Vendor', 'MachineType', 'Suffix', 'ScmProbeTemplate',
+        'Mode', 'PatternDrafts', 'WritePatternDrafts', 'Name', 'Grouping', 'ConfigType', 'ConfigFile', 'ConfigId', 'Limit', 'LogFile',
+        'LogLevel', 'LogBodyLimit')
+    $toolParams = (Get-Command $toolFile).Parameters
+    $positions = @($headPositions | ForEach-Object { $toolParams[$_].ParameterSets['__AllParameterSets'].Position })
+    Assert-Equal 0 $positions[0] '-Path keeps position 0'
+    Assert-Equal 1 $positions[1] '-Server keeps position 1'
+    Assert-Equal ((0..21) -join ',') ($positions -join ',') 'every parameter from before 2.4.0 keeps its position'
+    $cliLog = Join-Path $cliDir 'evaluate-server.log'
+    $run = Invoke-ToolProcess @('-Evaluate', '-PolicyId', '12', '-NodeId', '41,42', '-LogFile', $cliLog)
+    $runLog = [System.IO.File]::ReadAllText($cliLog)
+    Assert-True ($run.Code -eq 1 -and $runLog.Contains('evaluate requested: PolicyID 12') -and $runLog.Contains('node(s) 41, 42') -and $runLog.Contains('error: pass -Server')) '-Evaluate is dispatched and needs -Server'
+
+    # --- 15. -Evaluate (2.4.0): normalizer, kinds, arguments, CSV, stubbed SWIS flow
+    # (input, expected) pairs, not a hashtable: two inputs differ only in the case of Z.
+    $tsCases = @(
+        @('2026-12-07T04:10:59.2959679Z', '2026-12-07T04:10:59.295'), @('2026-12-07T04:10:59.2959679', '2026-12-07T04:10:59.295'),
+        @('2026-12-07T04:10:59.2950000', '2026-12-07T04:10:59.295'), @('2026-12-07T04:10:59.', '2026-12-07T04:10:59.000'),
+        @('2026-12-07T04:10:59', '2026-12-07T04:10:59.000'), @('2026-12-07T04:10:59Z', '2026-12-07T04:10:59.000'),
+        @('2026-12-07T04:10:59.5Z', '2026-12-07T04:10:59.500'), @(' 2026-12-07T04:10:59.12 ', '2026-12-07T04:10:59.120'),
+        # The table test_disa_stig_tool.py asserts for normalize_swis_time, input for input
+        # (review fix C3): the canonical forms, then text of any other shape trimmed and
+        # otherwise unchanged (a lower-case z is not the UTC marker the server writes).
+        @('  2026-12-07T04:10:59.1Z  ', '2026-12-07T04:10:59.100'), @('2026-12-07T04:10:59.2Z', '2026-12-07T04:10:59.200'),
+        @('2026-12-07T04:10:59.Z', '2026-12-07T04:10:59.000'), @(' 2026-12-07T04:10:59.1 ', '2026-12-07T04:10:59.100'),
+        @('not a time', 'not a time'), @('  not a time  ', 'not a time'), @('12345', '12345'),
+        @('2026-12-07T04:10:59.2959679+00:00', '2026-12-07T04:10:59.2959679+00:00'),
+        @('2026-12-07T04:10:59.2959679z', '2026-12-07T04:10:59.2959679z'),
+        @('2026-12-07T04:10', '2026-12-07T04:10'), @('/Date(1796616659295)/', '/Date(1796616659295)/'))
+    foreach ($c in $tsCases) { Assert-Equal $c[1] (ConvertTo-ScmTimestamp $c[0]) "timestamp '$($c[0])'" }
+    foreach ($blank in @('', '  ', "`t")) { Assert-True ($null -eq (ConvertTo-ScmTimestamp $blank)) "blank timestamp '$blank' is `$null" }
+    Assert-True ([string]::CompareOrdinal((ConvertTo-ScmTimestamp '2026-12-07T04:10:59Z'), (ConvertTo-ScmTimestamp '2026-12-07T04:10:59.001')) -lt 0) 'a whole second sorts before the next millisecond'
+    $parsedTs = [datetime]::ParseExact('2026-12-07T04:10:59.2959679', 'yyyy-MM-ddTHH:mm:ss.fffffff', [System.Globalization.CultureInfo]::InvariantCulture)
+    Assert-Equal '2026-12-07T04:10:59.295' (ConvertTo-ScmTimestamp $parsedTs) 'a [datetime] is formatted, the fraction cut to milliseconds'
+    Assert-Equal '2026-12-07T04:10:59.295' (ConvertTo-ScmTimestamp ([datetime]::SpecifyKind($parsedTs, [System.DateTimeKind]::Utc))) 'a UTC [datetime] is not converted'
+    Assert-Equal '2026-12-07T04:10:59.295' (ConvertTo-ScmTimestamp ([datetime]::SpecifyKind($parsedTs, [System.DateTimeKind]::Local))) 'a local [datetime] is not converted'
+    Assert-Equal '2026-12-07T04:10:59.295' (ConvertTo-ScmTimestamp ([System.DateTimeOffset]::new($parsedTs, [TimeSpan]::FromHours(5)))) 'a DateTimeOffset keeps its clock time'
+    Assert-True ($null -eq (ConvertTo-ScmTimestamp $null) -and $null -eq (ConvertTo-ScmTimestamp '')) 'no time is $null'
+    Assert-True (-not (Test-ScmNodeEvaluated $null '2026-12-07T04:10:59.295')) 'no rule time: not evaluated'
+    Assert-True (Test-ScmNodeEvaluated '2026-12-07T04:10:59.295' $null) 'a first rule time with no baseline: evaluated'
+    Assert-True (-not (Test-ScmNodeEvaluated '2026-12-07T04:10:59.295' '2026-12-07T04:10:59.295')) 'the same time: not evaluated'
+    Assert-True (Test-ScmNodeEvaluated '2026-12-07T04:14:02.500' '2026-12-07T04:10:59.295') 'a later time: evaluated'
+
+    Assert-Equal 'registry' (Get-ScmRuleKind "!equals`nexpected: 1`nsource: !scm.registry`n  key: HKEY_LOCAL_MACHINE\x") 'a registry condition is a registry check'
+    Assert-Equal 'attestation' (Get-ScmRuleKind "!matches`nexpression: 'V-42 reviewed: True'`nsource: !scm.powershell") 'the server''s single-quoted attestation'
+    Assert-Equal 'attestation' (Get-ScmRuleKind $regManual) 'the generated (double-quoted) attestation'
+    $templated = ConvertTo-ScmPolicyYaml $regBench '_v1' 'windows' (ConvertFrom-ProbeTemplate $goodTemplate 't')
+    Assert-Equal 'attestation' (Get-ScmRuleKind $templated) 'a -ScmProbeTemplate policy is an attestation too'
+    Assert-Equal 'other' (Get-ScmRuleKind "!matches`nexpression: 'Enabled'`nsource: !scm.powershell") 'a hand-made rule is other'
+    Assert-Equal 'other' (Get-ScmRuleKind "script: Write-Host 'V-1 reviewed: False'") 'the probe output alone is not an attestation'
+    Assert-Equal 'other' (Get-ScmRuleKind $null) 'no condition is other'
+    Assert-Equal 'attestation' (Get-ScmRuleKind "!matches`r`nexpression: 'V-42 reviewed: True'`r`nsource: !scm.powershell`r`n") 'an attestation with CRLF line ends'
+    Assert-Equal 'other' (Get-ScmRuleKind "!matches`nexpression: 'V-1 reviewed: True or later'`n") 'more text after the marker is other'
+    # The rule-kind table test_disa_stig_tool.py asserts with the same inputs (RULE_KIND_CASES,
+    # review fix C2): the attestation test comes first, so an attestation whose probe reads
+    # the registry is still an attestation.
+    $registryAttestation = "!matches`nexpression: `"V-1 reviewed: True`"`nsource: !scm.registry`nkey: HKEY_LOCAL_MACHINE\SOFTWARE\X`nname: `"V-1`"`n"
+    $kindCases = @(
+        @("!matches`nexpression: `"V-1 reviewed: True`"`nsource: !scm.powershell.script`n...", 'attestation'),
+        @("  condition: !matches`n    expression: 'V-1 reviewed: True'`n    source: !scm.powershell`n      script: Write-Host 'V-1 reviewed: False'`n", 'attestation'),
+        @($registryAttestation, 'attestation'),
+        @($registryAttestation.Replace('"', "'"), 'attestation'),
+        @("!equals`nexpected: 1`nsource: !scm.registry`nkey: ...`nname: ...`n", 'registry'),
+        @("!equals`nexpression: 'V-1 reviewed: True'`n", 'other'),
+        @("!contains`nvalue: 'x reviewed: True'`n", 'other'),
+        @("!matches {expression: 'V-1 reviewed: True', source: x}", 'other'),
+        @("!matches`nexpression: 'V-1 reviewed: True' # note`n", 'other'),
+        @('', 'other'),
+        @($null, 'other'))
+    foreach ($c in $kindCases) { Assert-Equal $c[1] (Get-ScmRuleKind $c[0]) ("rule kind of '" + ([string]$c[0] -replace "`n", '\n') + "'") }
+    # A -ScmProbeTemplate whose source is !scm.registry still makes attestations.
+    $registryTemplated = ConvertTo-ScmPolicyYaml $regBench '_v1' 'windows' (ConvertFrom-ProbeTemplate "!scm.registry`nkey: HKEY_LOCAL_MACHINE\SOFTWARE\X`nname: `"{id}`"`n" 't')
+    Assert-True ($registryTemplated.Contains('source: !scm.registry')) 'the registry-sourced template reads the registry'
+    # Each piece after '  condition: ' is one rule's condition (then the next rule's header).
+    Assert-Equal 'attestation' (Get-ScmRuleKind (($registryTemplated -split '  condition: ')[1])) 'a registry-sourced -ScmProbeTemplate policy is an attestation'
+    Assert-Equal 'registry' (Get-ScmRuleKind (($regYaml -split '  condition: ')[1])) 'a heuristic registry check is a registry check'
+    Assert-Equal 'attestation' (Get-ScmRuleKind (($regYaml -split '  condition: ')[2])) 'the rule a heuristic policy keeps as an attestation is one'
+
+    Assert-Throws { Test-EvaluateArgs 0 '' @() 600 } '^give exactly one of -PolicyId or -PolicyName$' 'neither -PolicyId nor -PolicyName is refused'
+    Assert-Throws { Test-EvaluateArgs 12 'x' @() 600 } '^give exactly one of -PolicyId or -PolicyName$' 'both -PolicyId and -PolicyName are refused'
+    Assert-Throws { Test-EvaluateArgs -3 '' @() 600 } '^-PolicyId must be above 0 \(got -3\)$' 'a negative -PolicyId is refused'
+    # -PolicyId 0 on the command line is a PolicyID, not a missing one (Python --policy-id 0).
+    Assert-Throws { Test-EvaluateArgs 0 '' @() 600 $true } '^-PolicyId must be above 0 \(got 0\)$' 'a -PolicyId of 0 that was given is refused as a PolicyID'
+    Assert-Throws { Test-EvaluateArgs 0 'x' @() 600 $true } '^give exactly one of -PolicyId or -PolicyName$' '-PolicyId 0 with -PolicyName is two choices'
+    Assert-Equal 0 (Test-EvaluateArgs 0 'P' @() 600 $false).Count '-PolicyName alone passes when -PolicyId was not given'
+    Assert-Throws { Test-EvaluateArgs 12 '' @(41, 0) 600 } '^-NodeId must be above 0 \(got 0\)$' 'a zero -NodeId is refused'
+    Assert-Equal '41,42,43' ((Test-EvaluateArgs 12 '' @(41, 42, 41, 43, 42) 600) -join ',') 'duplicate -NodeId values are dropped, order kept'
+    Assert-Equal '41,42,43' ((Test-EvaluateArgs 12 '' @('41, 42', '43,41') 600) -join ',') 'a -NodeId value may hold several comma-separated NodeIDs (powershell -File)'
+    Assert-True ((Test-EvaluateArgs 12 '' @('41') 600) -is [int[]]) 'the NodeIDs come back as integers'
+    Assert-Throws { Test-EvaluateArgs 12 '' @('41x') 600 } "-NodeId takes whole NodeID numbers \(got '41x'\)" 'a -NodeId that is not a number is refused'
+    Assert-Throws { Test-EvaluateArgs 12 '' @('41,') 600 } "-NodeId takes whole NodeID numbers \(got ''\)" 'an empty NodeID in a list is refused'
+    Assert-Equal 0 (Test-EvaluateArgs 0 'P' $null 0).Count 'no -NodeId is an empty list'
+    Assert-Equal 100 (Test-EvaluateArgs 12 '' (@(1..100) + @(1..100)) 7200).Count '100 distinct nodes are allowed'
+    Assert-Throws { Test-EvaluateArgs 12 '' @(1..101) 600 } '^at most 100 -NodeId values per run \(got 101\)$' '101 nodes are refused'
+    Assert-Throws { Test-EvaluateArgs 12 '' @() -1 } '^-Wait must be from 0 to 7200 seconds \(got -1\)$' 'a negative -Wait is refused'
+    Assert-Throws { Test-EvaluateArgs 12 '' @() 7201 } '^-Wait must be from 0 to 7200 seconds \(got 7201\)$' 'a -Wait over 7200 is refused'
+
+    $csvCases = @(@('=1+1', "`"'=1+1`""), @('+1', "`"'+1`""), @('-V-1', "`"'-V-1`""), @('@SUM', "`"'@SUM`""), @("`tx", "`"'`tx`""),
+                  @("`rx", "`"'`rx`""), @('a"b', '"a""b"'), @('x=1', '"x=1"'), @($true, '"True"'), @($false, '"False"'), @(41, '"41"'),
+                  @($null, '""'), @('', '""'))
+    foreach ($c in $csvCases) { Assert-Equal $c[1] (ConvertTo-CsvField $c[0]) ("CSV field for '" + [string]$c[0] + "'") }
+    Assert-True ((Test-SwisFalse $false) -and (Test-SwisFalse 'False') -and (Test-SwisFalse 0) -and -not (Test-SwisFalse $true) -and
+                 -not (Test-SwisFalse 'True') -and -not (Test-SwisFalse $null)) 'Enabled false is read from a boolean, a string or a number'
+
+    $extra = Format-ScmNodeResult @{ Node = @{ NodeId = 7; Caption = 'n7' }; LastUpdate = $null; Errors = @(); Polling = @(@{ Type = 4; Message = 'plugin down' })
+        Rules = @(@{ Status = 'Passed'; Kind = 'other' }, @{ Status = 'Error'; Kind = 'other' }, @{ Status = 'Error'; Kind = 'registry' }, @{ Status = 'NotApplicable'; Kind = 'other' }) }
+    Assert-Equal ("node 7 n7: 1 passed, 0 failed, 0 unknown, 2 Error, 1 NotApplicable of 4 rule(s), evaluated never (server time)`n" +
+                  "  registry checks: 0 passed, 0 failed, 0 unknown`n  other rules: 1 passed, 0 failed, 0 unknown`n" +
+                  "  SCM polling error on this node: type 4 (SCM plugin issue): plugin down") ($extra -join "`n") 'other statuses, never, an empty kind and a labelled polling error'
+    # Other statuses keep the server's name (review fix C7), the same case as
+    # test_disa_stig_tool.py: rules handed over out of RuleID order on purpose, since the
+    # name shown is the form seen first in RuleID order.
+    $c7Status = @{ 1 = 'Failed'; 2 = 'NotApplicable'; 3 = 'ERROR'; 4 = 'error'; 5 = 'Passed' }
+    $c7Rules = @(4, 1, 5, 3, 2 | ForEach-Object { @{ RuleId = $_; Status = $c7Status[$_]; Kind = 'registry' } })
+    $c7Lines = Format-ScmNodeResult @{ Node = @{ NodeId = 41; Caption = 'WEB01' }; LastUpdate = '2026-12-07T04:13:59.100'; Errors = @(); Polling = @(); Rules = $c7Rules }
+    Assert-Equal 'node 41 WEB01: 1 passed, 1 failed, 0 unknown, 2 ERROR, 1 NotApplicable of 5 rule(s), evaluated 2026-12-07 04:13:59.100 (server time)' `
+        $c7Lines[0] 'other statuses keep the first name seen in RuleID order, merged across case'
+    $c7Rules = @(@(1, 'PASSED'), @(2, ' failed '), @(3, 'UNKNOWN'), @(4, ''), @(5, ' NotApplicable '), @(6, $null)) |
+        ForEach-Object { @{ RuleId = $_[0]; Status = $_[1]; Kind = 'registry' } }
+    $c7Lines = Format-ScmNodeResult @{ Node = @{ NodeId = 41; Caption = 'WEB01' }; LastUpdate = $null; Errors = @(); Polling = @(); Rules = @($c7Rules) }
+    Assert-True ($c7Lines[0].StartsWith('node 41 WEB01: 1 passed, 1 failed, 3 unknown, 1 NotApplicable of 6 rule(s), ')) 'passed, failed and unknown match in any case after trimming; no status is unknown'
+    Assert-Equal '  registry checks: 1 passed, 1 failed, 3 unknown' $c7Lines[1] 'the kind line counts the same way'
+    $c7Csv = ConvertTo-EvaluateCsv @(@{ Node = @{ NodeId = 41; Caption = 'WEB01' }; Rules = @(
+        @{ RuleId = 4; DisplayId = 'V-4'; Name = 'Rule 4'; Kind = 'registry'; Status = 'error'; Enabled = $true; DetailsUrl = $null },
+        @{ RuleId = 3; DisplayId = 'V-3'; Name = 'Rule 3'; Kind = 'registry'; Status = 'ERROR'; Enabled = $true; DetailsUrl = $null }) })
+    Assert-Equal '"ERROR"|"error"' ((@($c7Csv.Text -split "`r`n")[1..2] | ForEach-Object { ($_ -split ',')[6] }) -join '|') 'the CSV keeps the raw StatusName, rules by RuleID'
+    Assert-Equal '  SCM polling error on this node: type (none)' (Format-ScmNodeResult @{ Node = @{ NodeId = 45; Caption = '(no caption)' }; LastUpdate = $null; Errors = @()
+        Polling = @(@{ Type = ''; Message = '' }); Rules = @() })[-1] 'an empty polling error Type reads (none)'
+    $zeroErrors = Format-ScmNodeResult @{ Node = @{ NodeId = 46; Caption = 'n46' }; LastUpdate = $null; Polling = @(); Rules = @()
+        Errors = @(@{ Title = 'Script failed'; Count = 0 }) }
+    Assert-True (-not ($zeroErrors -join "`n").Contains('rule evaluation errors')) 'error rows that count no errors print no line, as in Python'
+
+    # A stateful stub of Orion.PolicyEngine and Orion.Nodes. Times[node] is the newest rule
+    # time each MAX(LastUpdate) read returns in turn (the last one stays).
+    function Reset-EvalFake {
+        $script:E = @{
+            Policies = @(
+                @{ PolicyID = 12; Name = 'Win 2022 STIG_v1'; PluginName = 'SCM'; BuiltIn = $false },
+                @{ PolicyID = 13; Name = 'Win 2022 STIG_v2'; PluginName = 'SCM'; BuiltIn = $false },
+                @{ PolicyID = 14; Name = 'win 2022 stig_v3'; PluginName = 'SCM'; BuiltIn = $false },
+                @{ PolicyID = 20; Name = 'Twin'; PluginName = 'SCM'; BuiltIn = $false },
+                @{ PolicyID = 21; Name = 'Twin'; PluginName = 'SCM'; BuiltIn = $false })
+            Nodes = @{
+                '41' = @{ Caption = 'win-01'; MachineType = 'Windows 2022 Server'; ObjectSubType = 'Agent' }
+                '42' = @{ Caption = 'win-02'; MachineType = 'Windows 2022 Server'; ObjectSubType = 'WMI' }
+                '43' = @{ Caption = 'win-03'; MachineType = 'Windows 2022 Server'; ObjectSubType = 'Agent' } }
+            Assigned = @{ '12' = [System.Collections.ArrayList]@('41') }
+            Rules = @(
+                @{ RuleID = 503; DisplayId = 'V-43'; Name = 'Other rule'; Enabled = $true; DetailsUrl = '@evil'; ConditionYAML = "!matches`nexpression: 'Enabled'" },
+                @{ RuleID = 501; DisplayId = 'V-41'; Name = 'Registry rule'; Enabled = $true; DetailsUrl = '/Orion/SCM/Details?rule=501'; ConditionYAML = "!equals`nexpected: 1`nsource: !scm.registry" },
+                @{ RuleID = 502; DisplayId = 'V-42'; Name = '=HYPERLINK("http://x")'; Enabled = 'False'; DetailsUrl = $null; ConditionYAML = "!matches`nexpression: 'V-42 reviewed: True'" },
+                @{ RuleID = 504; DisplayId = '-V-44'; Name = 'Attest "two"'; Enabled = $true; DetailsUrl = '/Orion/SCM/Details?rule=504'; ConditionYAML = "!matches`nexpression: `"V-44 reviewed: True`"" })
+            Status = @{ '501' = 'Passed'; '502' = 'Failed'; '503' = 'Unknown'; '504' = 'Failed' }
+            NodeStatus = @{ '42' = 'Unknown' }
+            Times = @{ '41' = [System.Collections.ArrayList]@('2026-12-07T04:10:59.2950000', '2026-12-07T04:10:59.2959679Z', '2026-12-07T04:14:02.5')
+                       '42' = [System.Collections.ArrayList]@($null, '2026-12-07T04:13:00.1234567Z') }
+            Errors = @{ '41' = @(@{ ErrorTypeTitle = 'Script failed'; N = 2 }, @{ ErrorTypeTitle = 'Timeout'; N = 1 }) }
+            Polling = @{ '42' = @(@{ Type = 2; Message = $null }, @{ Type = 7; Message = 'inventory not collected' }) }
+            Calls = New-Object System.Collections.ArrayList
+            # The parameters of every one-node assignment read, as 'PolicyID/NodeID'.
+            OneReads = New-Object System.Collections.ArrayList
+            # How the assignment count answers: 'count', 'norow' or 'null'.
+            CountAnswer = 'count'
+        }
+    }
+    # Policy 12 assigned to agent nodes 1..Count, listed in NodeID order, with node Count+1
+    # present and unassigned; the list query returns only the first 100 of them, as the
+    # server does (the same shape as many_assigned in test_disa_stig_tool.py).
+    function Set-ManyAssigned([int]$Count) {
+        Reset-EvalFake
+        foreach ($n in 1..($Count + 1)) { $script:E.Nodes[[string]$n] = @{ Caption = "N$n"; MachineType = 'Windows 2022 Server'; ObjectSubType = 'Agent' } }
+        $script:E.Assigned['12'] = New-Object System.Collections.ArrayList
+        foreach ($n in 1..$Count) { [void]$script:E.Assigned['12'].Add([string]$n) }
+    }
+    function Test-EvalAssigned($PolicyKey, [string]$NodeKey) {
+        return ($script:E.Assigned.ContainsKey([string]$PolicyKey) -and $script:E.Assigned[[string]$PolicyKey] -contains $NodeKey)
+    }
+    function Invoke-SwisQuery($Conn, [string]$Swql, $Parameters) {
+        [void]$script:E.Calls.Add("query: $Swql")
+        if ($Parameters -and $Parameters.ContainsKey('n') -and $Swql -ne $script:EvaluatePolicyByNameSwql -and $Parameters.n -isnot [string]) { throw 'the NodeID parameter must be a string' }
+        $rows = New-Object System.Collections.ArrayList
+        if ($Swql -ceq $script:EvaluatePolicyByIdSwql) {
+            foreach ($p in $script:E.Policies) { if ($p.PolicyID -eq $Parameters.id) { [void]$rows.Add([pscustomobject]$p) } }
+        } elseif ($Swql -ceq $script:EvaluatePolicyByNameSwql) {
+            foreach ($p in $script:E.Policies) { if ($p.Name -eq $Parameters.n) { [void]$rows.Add([pscustomobject]$p) } }
+        } elseif ($Swql -ceq $script:EvaluatePolicyLikeSwql) {
+            $prefix = $Parameters.p.Substring(0, $Parameters.p.Length - 1)
+            foreach ($p in $script:E.Policies) { if ($p.Name.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) { [void]$rows.Add([pscustomobject]@{ PolicyID = $p.PolicyID; Name = $p.Name }) } }
+        } elseif ($Swql -ceq $script:EvaluateAssignedSwql) {
+            # SELECT TOP 100: the server lists no more than 100 rows.
+            if ($script:E.Assigned.ContainsKey([string]$Parameters.p)) {
+                foreach ($n in @($script:E.Assigned[[string]$Parameters.p] | Select-Object -First 100)) { [void]$rows.Add([pscustomobject]@{ EntityIDs = $n; UnknownRulesCount = 0; PassedRulesCount = 0; FailedRulesCount = 0; EvaluatedRulesCount = 0 }) }
+            }
+        } elseif ($Swql -ceq $script:EvaluateAssignedOneSwql) {
+            [void]$script:E.OneReads.Add("$($Parameters.p)/$($Parameters.n)")
+            if (Test-EvalAssigned $Parameters.p $Parameters.n) { [void]$rows.Add([pscustomobject]@{ EntityIDs = $Parameters.n }) }
+        } elseif ($Swql -ceq $script:EvaluateAssignedCountSwql) {
+            $n = 0; if ($script:E.Assigned.ContainsKey([string]$Parameters.p)) { $n = $script:E.Assigned[[string]$Parameters.p].Count }
+            if ($script:E.CountAnswer -eq 'count') { [void]$rows.Add([pscustomobject]@{ N = $n }) }
+            elseif ($script:E.CountAnswer -eq 'null') { [void]$rows.Add([pscustomobject]@{ N = $null }) }
+        } elseif ($Swql -ceq $script:EvaluateNodeSwql) {
+            $node = $script:E.Nodes[[string]$Parameters.id]
+            if ($node) { [void]$rows.Add([pscustomobject]@{ NodeID = $Parameters.id; Caption = $node.Caption; MachineType = $node.MachineType; ObjectSubType = $node.ObjectSubType; Uri = "swis://orion.example.com/Orion/Orion.Nodes/NodeID=$($Parameters.id)" }) }
+        } elseif ($Swql -ceq $script:EvaluateLastUpdateSwql) {
+            if (Test-EvalAssigned $Parameters.p $Parameters.n) {
+                $t = $null; $q = $script:E.Times[$Parameters.n]
+                if ($null -ne $q -and $q.Count -gt 0) { $t = $q[0]; if ($q.Count -gt 1) { $q.RemoveAt(0) } }
+                [void]$rows.Add([pscustomobject]@{ LastUpdate = $t })
+            }
+        } elseif ($Swql -ceq $script:EvaluateRulesSwql) {
+            if (Test-EvalAssigned $Parameters.p $Parameters.n) {
+                $t = $null; $q = $script:E.Times[$Parameters.n]; if ($null -ne $q -and $q.Count -gt 0) { $t = $q[0] }
+                foreach ($r in $script:E.Rules) {
+                    $s = $script:E.Status[[string]$r.RuleID]; if ($script:E.NodeStatus.ContainsKey($Parameters.n)) { $s = $script:E.NodeStatus[$Parameters.n] }
+                    [void]$rows.Add([pscustomobject]@{ StatusName = $s; DetailsUrl = $r.DetailsUrl; LastUpdate = $t; RuleID = $r.RuleID; DisplayId = $r.DisplayId
+                        Name = $r.Name; Enabled = $r.Enabled; ConditionYAML = $r.ConditionYAML })
+                }
+            }
+        } elseif ($Swql -ceq $script:EvaluateErrorsSwql) {
+            if ($script:E.Errors.ContainsKey($Parameters.n)) { foreach ($e in $script:E.Errors[$Parameters.n]) { [void]$rows.Add([pscustomobject]$e) } }
+        } elseif ($Swql -ceq $script:EvaluatePollingSwql) {
+            if ($script:E.Polling.ContainsKey([string]$Parameters.id)) { foreach ($e in $script:E.Polling[[string]$Parameters.id]) { [void]$rows.Add([pscustomobject]$e) } }
+        } else { throw "fake has no answer for: $Swql" }
+        return @($rows)
+    }
+    function Invoke-SwisVerbCall($Conn, [string]$Entity, [string]$SwisVerb, [array]$Arguments) {
+        $shown = New-Object System.Collections.ArrayList
+        foreach ($a in $Arguments) { if ($null -eq $a) { [void]$shown.Add('null') } else { [void]$shown.Add([string]$a) } }
+        [void]$script:E.Calls.Add("verb: $Entity.$SwisVerb(" + ($shown -join ', ') + ')')
+        if ($SwisVerb -eq 'AssignToEntity') {
+            $key = [string]$Arguments[0]
+            if (-not $script:E.Assigned.ContainsKey($key)) { $script:E.Assigned[$key] = New-Object System.Collections.ArrayList }
+            [void]$script:E.Assigned[$key].Add((([string]$Arguments[1]) -replace '^.*NodeID=', ''))
+        }
+        return $null
+    }
+    $evalOut = New-Object System.Collections.ArrayList
+    $evalLog = { param($m) [void]$evalOut.Add($m) }
+    $script:Slept = New-Object System.Collections.ArrayList
+    $script:FakeNow = [datetime]::new(2026, 12, 7, 4, 0, 0, [System.DateTimeKind]::Utc)
+    $fakeClock = { $script:FakeNow }
+    $fakeSleep = { param([double]$Seconds) [void]$script:Slept.Add($Seconds); $script:FakeNow = $script:FakeNow.AddSeconds($Seconds) }
+    function Invoke-Eval([hashtable]$A) {
+        $evalOut.Clear(); $script:Slept.Clear(); $script:E.Calls.Clear(); $script:E.OneReads.Clear()
+        $p = @{ Conn = @{}; Log = $evalLog; Sleep = $fakeSleep; Clock = $fakeClock; Interval = 30 }
+        foreach ($k in $A.Keys) { $p[$k] = $A[$k] }
+        return Invoke-ScmEvaluate @p
+    }
+    function Get-EvalError([hashtable]$A) {
+        try { [void](Invoke-Eval $A); return '(no exception)' } catch { return $_.Exception.Message }
+    }
+    function Get-EvalVerbs { return @($script:E.Calls | Where-Object { $_ -like 'verb: *' }) }
+    $uri41 = 'swis://orion.example.com/Orion/Orion.Nodes/NodeID=41'
+    $uri42 = 'swis://orion.example.com/Orion/Orion.Nodes/NodeID=42'
+    $totals12 = 'SCM policy "Win 2022 STIG_v1": 1 node(s); 1 passed, 2 failed, 1 unknown; 1 rule(s) disabled in the policy'
+    $attestNote = 'note: manual-review attestations fail until an engineer reviews each rule and disables or replaces it; see README "Why un-reviewed SCM rules show Failed"'
+    $node41Lines = @(
+        'node 41 win-01: 1 passed, 2 failed, 1 unknown of 4 rule(s), evaluated 2026-12-07 04:14:02.500 (server time)',
+        '  registry checks: 1 passed, 0 failed, 0 unknown',
+        '  manual-review attestations: 0 passed, 2 failed, 0 unknown',
+        '  other rules: 0 passed, 0 failed, 1 unknown',
+        '  rule evaluation errors: 3 (Script failed x2; Timeout x1)')
+
+    # By PolicyID, the targets from the assignments; the baseline and the next read are the
+    # same instant in two shapes, so the node finishes only on the second check.
+    Reset-EvalFake
+    $csvOut = Join-Path $scratch 'evaluate results.csv'
+    $res = Invoke-Eval @{ Id = 12; CsvPath = $csvOut }
+    $expected = @(
+        'evaluating SCM policy "Win 2022 STIG_v1" (PolicyID 12) on 1 node(s)',
+        '  node 41 win-01 (Windows 2022 Server, Agent): already assigned',
+        'started the evaluation on node 41 win-01',
+        'waiting up to 600 s for the evaluation (checked every 30 s)',
+        '  0/1 node(s) evaluated (30 s)',
+        '  1/1 node(s) evaluated (60 s)') + $node41Lines + @($totals12, $attestNote, "wrote ${csvOut}: 4 rule result(s)")
+    Assert-Equal ($expected -join "`n") (@($evalOut) -join "`n") 'evaluate by PolicyID prints the plan, the wait and the results'
+    Assert-Equal '30,30' (@($script:Slept) -join ',') 'the wait loop sleeps one interval per check'
+    Assert-Equal "verb: Orion.PolicyEngine.Policy.PollNowAndEvaluate(12, $uri41)" ((Get-EvalVerbs) -join '|') 'an assigned node is only polled'
+    Assert-True (@($res.Unfinished).Count -eq 0 -and @($res.Results).Count -eq 1 -and $res.Policy.PolicyId -eq 12) 'evaluate returns the finished results'
+    $csvBytes = [System.IO.File]::ReadAllBytes($csvOut)
+    $expectedCsv = ('"NodeID","Node","RuleID","DisplayId","Rule","Kind","Status","Enabled","DetailsUrl"' + "`r`n" +
+        '"41","win-01","501","V-41","Registry rule","registry","Passed","True","/Orion/SCM/Details?rule=501"' + "`r`n" +
+        '"41","win-01","502","V-42","''=HYPERLINK(""http://x"")","attestation","Failed","False",""' + "`r`n" +
+        '"41","win-01","503","V-43","Other rule","other","Unknown","True","''@evil"' + "`r`n" +
+        '"41","win-01","504","''-V-44","Attest ""two""","attestation","Failed","True","/Orion/SCM/Details?rule=504"' + "`r`n")
+    Assert-Equal $expectedCsv ([System.Text.Encoding]::UTF8.GetString($csvBytes)) 'the CSV bytes: quoted fields, rules by RuleID, formula guard, CRLF'
+    Assert-Equal 0x22 ([int]$csvBytes[0]) 'the CSV has no BOM'
+
+    # By name, with -DryRun: the plan only.
+    Reset-EvalFake
+    $res = Invoke-Eval @{ PolicyName = 'Win 2022 STIG_v1'; Plan = $true }
+    Assert-Equal ('evaluating SCM policy "Win 2022 STIG_v1" (PolicyID 12) on 1 node(s)|  node 41 win-01 (Windows 2022 Server, Agent): already assigned|' +
+                  'dry run: nothing was assigned or evaluated') (@($evalOut) -join '|') 'evaluate by name with -DryRun prints the plan'
+    Assert-Equal 0 @(Get-EvalVerbs).Count '-DryRun invokes nothing'
+    Assert-Equal 0 @($script:E.Calls | Where-Object { $_ -eq "query: $($script:EvaluateLastUpdateSwql)" }).Count '-DryRun reads no rule times'
+
+    Reset-EvalFake
+    Assert-Equal 'no SCM policy named "Win 2022 STIG"; policies whose names start with it: "Win 2022 STIG_v1" (PolicyID 12), "Win 2022 STIG_v2" (PolicyID 13)' `
+        (Get-EvalError @{ PolicyName = 'Win 2022 STIG' }) 'an unknown name lists the policies whose names start with it (exact case)'
+    Assert-Equal 'no SCM policy named "Nothing here"' (Get-EvalError @{ PolicyName = 'Nothing here' }) 'an unknown name with no similar names'
+    Assert-Equal 'no SCM policy with PolicyID 99' (Get-EvalError @{ Id = 99 }) 'an unknown PolicyID'
+    Assert-Equal '2 SCM policies are named "Twin" (PolicyID 20, 21); pass -PolicyId' (Get-EvalError @{ PolicyName = 'Twin' }) 'a name shared by two policies is refused'
+    Assert-Equal ("PolicyID 13 is assigned to no node; pass -NodeId <NodeID> (find agent nodes with: SELECT NodeID, Caption, " +
+                  "MachineType, ObjectSubType FROM Orion.Nodes WHERE ObjectSubType = 'Agent')") (Get-EvalError @{ Id = 13 }) 'a policy with no node and no -NodeId'
+    Assert-Equal 'no node with NodeID 999' (Get-EvalError @{ Id = 12; NodeIds = @(41, 999) }) 'an unknown NodeID is refused'
+    Assert-Equal 0 @(Get-EvalVerbs).Count 'an unknown NodeID changes nothing'
+
+    # -NodeId with an unassigned agentless node: warned, assigned, then polled.
+    Reset-EvalFake
+    $res = Invoke-Eval @{ Id = 12; NodeIds = @(42) }
+    $expected = @(
+        'warning: node 42 win-02 is polled over WMI, not by an agent; on the server this tool was checked against, SCM left such nodes Unknown with the polling error "Agent missing"',
+        'evaluating SCM policy "Win 2022 STIG_v1" (PolicyID 12) on 1 node(s)',
+        '  node 42 win-02 (Windows 2022 Server, WMI): will be assigned',
+        'assigned PolicyID 12 to node 42 win-02',
+        'started the evaluation on node 42 win-02',
+        'waiting up to 600 s for the evaluation (checked every 30 s)',
+        '  1/1 node(s) evaluated (30 s)',
+        'node 42 win-02: 0 passed, 0 failed, 4 unknown of 4 rule(s), evaluated 2026-12-07 04:13:00.123 (server time)',
+        '  registry checks: 0 passed, 0 failed, 1 unknown',
+        '  manual-review attestations: 0 passed, 0 failed, 2 unknown',
+        '  other rules: 0 passed, 0 failed, 1 unknown',
+        '  SCM polling error on this node: type 2 (agent missing)',
+        '  SCM polling error on this node: type 7: inventory not collected',
+        'SCM policy "Win 2022 STIG_v1": 1 node(s); 0 passed, 0 failed, 4 unknown; 1 rule(s) disabled in the policy')
+    Assert-Equal ($expected -join "`n") (@($evalOut) -join "`n") 'an unassigned node is assigned, then evaluated'
+    Assert-Equal ("verb: Orion.PolicyEngine.Policy.AssignToEntity(12, $uri42, null)|verb: Orion.PolicyEngine.Policy.PollNowAndEvaluate(12, $uri42)") `
+        ((Get-EvalVerbs) -join '|') 'AssignToEntity (data null) comes before PollNowAndEvaluate'
+    $firstAssign = $script:E.Calls.IndexOf("verb: Orion.PolicyEngine.Policy.AssignToEntity(12, $uri42, null)")
+    Assert-True ($firstAssign -ge 0 -and $firstAssign -lt $script:E.Calls.IndexOf("query: $($script:EvaluateLastUpdateSwql)")) 'the baseline is read after the assignment'
+
+    # -NoPoll: an unassigned target is dropped, nothing is invoked, nothing waits.
+    Reset-EvalFake
+    $res = Invoke-Eval @{ Id = 12; NodeIds = @(41, 43); ReadOnly = $true }
+    $expected = @('node 43 win-03: not assigned to this policy; nothing to read',
+        'reading the current results of SCM policy "Win 2022 STIG_v1" (PolicyID 12) on 1 node(s)',
+        '  node 41 win-01 (Windows 2022 Server, Agent)',
+        'node 41 win-01: 1 passed, 2 failed, 1 unknown of 4 rule(s), evaluated 2026-12-07 04:10:59.295 (server time)') + $node41Lines[1..4] + @($totals12, $attestNote)
+    Assert-Equal ($expected -join "`n") (@($evalOut) -join "`n") '-NoPoll reads the current results'
+    Assert-True (@(Get-EvalVerbs).Count -eq 0 -and $script:Slept.Count -eq 0) '-NoPoll invokes nothing and does not wait'
+
+    # -Wait 0: the evaluation starts and the previous results are shown; no rule disabled.
+    Reset-EvalFake
+    $script:E.Rules[2].Enabled = $true
+    $res = Invoke-Eval @{ Id = 12; WaitSeconds = 0 }
+    Assert-True ((@($evalOut) -contains 'not waiting (-Wait 0): the results below are from the previous evaluation, if any') -and $script:Slept.Count -eq 0) '-Wait 0 does not wait'
+    Assert-Equal 1 @(Get-EvalVerbs).Count '-Wait 0 still starts the evaluation'
+    Assert-True (@($evalOut) -contains 'SCM policy "Win 2022 STIG_v1": 1 node(s); 1 passed, 2 failed, 1 unknown') 'the disabled clause is left out when no rule is disabled'
+
+    # Timeout: the rule time never moves; the results are printed, then the run fails.
+    Reset-EvalFake
+    $script:E.Times['41'] = [System.Collections.ArrayList]@('2026-12-07T04:10:59.2950000')
+    $evalError = Get-EvalError @{ Id = 12; WaitSeconds = 70 }
+    Assert-Equal ('the evaluation did not finish on 1 node(s) within 70 s (41); their results above are from the previous evaluation, ' +
+                  'if any. Run -Evaluate again later with -NoPoll to read them.') $evalError 'a timeout names the unfinished nodes'
+    Assert-Equal '30,30,10' (@($script:Slept) -join ',') 'the last sleep is no longer than the time left'
+    Assert-Equal '  0/1 node(s) evaluated (30 s)|  0/1 node(s) evaluated (60 s)|  0/1 node(s) evaluated (70 s)' `
+        (@($evalOut | Where-Object { $_ -like '  0/1 *' }) -join '|') 'one progress line per check'
+    Assert-True ((@($evalOut) -contains $totals12) -and (@($evalOut | Where-Object { $_ -like 'node 41 win-01: *evaluated 2026-12-07 04:10:59.295 *' }).Count -eq 1)) 'the results are printed before the timeout error'
+
+    # --- 15a. review fixes C1, C4, C5 and C6 (the same cases as test_disa_stig_tool.py)
+    function Get-EvalQueryCount([string]$Swql) { return @($script:E.Calls | Where-Object { $_ -eq "query: $Swql" }).Count }
+    $assignVerb = 'verb: Orion.PolicyEngine.Policy.AssignToEntity'
+    $pollVerb = 'verb: Orion.PolicyEngine.Policy.PollNowAndEvaluate'
+    $nodeUri = 'swis://orion.example.com/Orion/Orion.Nodes/NodeID='
+
+    # C1: a -NodeId outside a full (TOP 100) assignment list is read on its own, so a node
+    # assigned beyond the first 100 rows is never assigned a second time.
+    Set-ManyAssigned 150
+    $res = Invoke-Eval @{ Id = 12; NodeIds = @(41, 150, 151); WaitSeconds = 0 }
+    Assert-True (@($evalOut) -contains '  node 150 N150 (Windows 2022 Server, Agent): already assigned') 'a -NodeId assigned beyond the first 100 rows is already assigned'
+    Assert-True (@($evalOut) -contains '  node 151 N151 (Windows 2022 Server, Agent): will be assigned') 'a -NodeId outside the list and not assigned will be assigned'
+    Assert-Equal ("$assignVerb(12, ${nodeUri}151, null)|$pollVerb(12, ${nodeUri}41)|$pollVerb(12, ${nodeUri}150)|$pollVerb(12, ${nodeUri}151)") `
+        ((Get-EvalVerbs) -join '|') 'only the node that is not assigned gets AssignToEntity'
+    Assert-Equal '12/150|12/151' (@($script:E.OneReads) -join '|') 'only the nodes outside the list are read on their own, NodeID as a string'
+    Assert-Equal 0 (Get-EvalQueryCount $script:EvaluateAssignedCountSwql) 'explicit -NodeId values are not counted'
+    Assert-Equal 0 @($evalOut | Where-Object { $_ -like 'warning:*' }).Count 'explicit -NodeId values print no warning'
+    # -NoPoll reads node 150 instead of skipping it as unassigned.
+    Set-ManyAssigned 150
+    $res = Invoke-Eval @{ Id = 12; NodeIds = @(150); ReadOnly = $true }
+    Assert-Equal '150' (@($res.Targets | ForEach-Object { $_.NodeId }) -join ',') '-NoPoll reads a node assigned beyond the first 100 rows'
+    Assert-Equal ('reading the current results of SCM policy "Win 2022 STIG_v1" (PolicyID 12) on 1 node(s)|  node 150 N150 (Windows 2022 Server, Agent)') `
+        (@($evalOut)[0..1] -join '|') '-NoPoll shows the node as a target'
+    Assert-True (-not (@($evalOut) -join "`n").Contains('not assigned to this policy') -and @(Get-EvalVerbs).Count -eq 0) '-NoPoll does not skip it and invokes nothing'
+    # A list that is not full is complete: an unassigned node costs no extra read.
+    Reset-EvalFake
+    [void](Invoke-Eval @{ Id = 12; NodeIds = @(43); Plan = $true })
+    Assert-Equal 0 $script:E.OneReads.Count 'a list that is not full needs no one-node read'
+
+    # C1: the default targets of a policy assigned to more than 100 nodes are the first 100
+    # the server lists, with a warning (console and run log) before the first node lookup.
+    $tooMany = 'warning: PolicyID 12 is assigned to {0} nodes; evaluate works on at most 100 per run, so it takes the first 100 the server lists. Pass -NodeId to choose them.'
+    Set-ManyAssigned 150
+    $c1Log = Join-Path $scratch 'evaluate-c1.log'
+    [void](Initialize-ToolLog $c1Log 'info')
+    $res = Invoke-Eval @{ Id = 12; Plan = $true }
+    Assert-Equal (($tooMany -f 150) + '|evaluating SCM policy "Win 2022 STIG_v1" (PolicyID 12) on 100 node(s)') (@($evalOut)[0..1] -join '|') 'default targets beyond the first 100 warn with the count'
+    Assert-True ([System.IO.File]::ReadAllText($c1Log).Contains(' WARN  scm    ' + ($tooMany -f 150) + "`n")) 'the warning reaches the run log at warn level'
+    Assert-Equal ((1..100) -join ',') (@($res.Targets | ForEach-Object { $_.NodeId }) -join ',') 'the first 100 nodes the server lists are the targets'
+    $sent = @($script:E.Calls | Where-Object { $_ -like 'query: *' })
+    $countAt = [array]::IndexOf($sent, "query: $($script:EvaluateAssignedCountSwql)")
+    Assert-True ((Get-EvalQueryCount $script:EvaluateAssignedCountSwql) -eq 1 -and $countAt -eq [array]::IndexOf($sent, "query: $($script:EvaluateAssignedSwql)") + 1 -and
+                 $countAt -lt [array]::IndexOf($sent, "query: $($script:EvaluateNodeSwql)")) 'the count is read once, after the assignments and before the first node lookup'
+    Assert-Equal 0 $script:E.OneReads.Count 'default targets need no one-node read'
+    foreach ($answer in @('norow', 'null')) {
+        Set-ManyAssigned 150
+        $script:E.CountAnswer = $answer
+        [void](Invoke-Eval @{ Id = 12; Plan = $true })
+        Assert-Equal ($tooMany -f 'more than 100') @($evalOut)[0] "no count back ($answer) still warns"
+    }
+    # Exactly 100: the list is full, so the count is read, and it says nothing is left out.
+    # Fewer than 100: the list is complete and nothing is counted.
+    foreach ($case in @(@(100, 1), @(99, 0))) {
+        Set-ManyAssigned $case[0]
+        $res = Invoke-Eval @{ Id = 12; Plan = $true }
+        Assert-Equal 0 @($evalOut | Where-Object { $_ -like 'warning:*' }).Count "$($case[0]) assignments: no warning"
+        Assert-Equal $case[1] (Get-EvalQueryCount $script:EvaluateAssignedCountSwql) "$($case[0]) assignments: the count is read $($case[1]) time(s)"
+        Assert-Equal $case[0] @($res.Targets).Count "$($case[0]) assignments: every one is a target"
+    }
+
+    # C4: -NoPoll with no assigned target is an error, and no CSV is written.
+    Reset-EvalFake
+    $noCsv = Join-Path $scratch 'no-target.csv'
+    Assert-Equal 'none of the target nodes is assigned to PolicyID 12; nothing to read (without -NoPoll, -Evaluate assigns them)' `
+        (Get-EvalError @{ Id = 12; NodeIds = @(43); ReadOnly = $true; CsvPath = $noCsv }) '-NoPoll with no assigned target is an error'
+    Assert-True (-not (Test-Path -LiteralPath $noCsv)) 'no CSV is written when no target is left'
+    Assert-Equal 'node 43 win-03: not assigned to this policy; nothing to read' (@($evalOut) -join '|') 'the skipped node is reported before the error'
+
+    # C5: one target loop in the Python edition's order. An unassigned WMI node under
+    # -NoPoll gets the warning, then the skip line.
+    $warn42 = ('warning: node 42 win-02 is polled over WMI, not by an agent; on the server this tool was checked against, SCM left such ' +
+               'nodes Unknown with the polling error "Agent missing"')
+    Reset-EvalFake
+    [void](Invoke-Eval @{ Id = 12; NodeIds = @(41, 42); ReadOnly = $true })
+    Assert-Equal ($warn42 + '|node 42 win-02: not assigned to this policy; nothing to read|' +
+                  'reading the current results of SCM policy "Win 2022 STIG_v1" (PolicyID 12) on 1 node(s)') (@($evalOut)[0..2] -join '|') 'an unassigned WMI node under -NoPoll is warned, then skipped'
+    # -NodeId 42,999 warns for 42 before failing on 999, and changes nothing.
+    Reset-EvalFake
+    Assert-Equal 'no node with NodeID 999' (Get-EvalError @{ Id = 12; NodeIds = @(42, 999) }) 'an unknown NodeID after a WMI node is refused'
+    Assert-Equal $warn42 (@($evalOut) -join '|') 'the warning for 42 comes before the failure on 999'
+    Assert-Equal 0 @(Get-EvalVerbs).Count 'the failure on 999 assigns nothing'
+    # Every lookup still happens before the first AssignToEntity.
+    Reset-EvalFake
+    [void](Invoke-Eval @{ Id = 12; NodeIds = @(42, 43); WaitSeconds = 0 })
+    $lastLookup = $script:E.Calls.LastIndexOf("query: $($script:EvaluateNodeSwql)")
+    $firstAssign = -1
+    for ($i = 0; $i -lt $script:E.Calls.Count; $i++) { if ($script:E.Calls[$i] -like "$assignVerb*") { $firstAssign = $i; break } }
+    Assert-True ($lastLookup -ge 0 -and $firstAssign -gt $lastLookup) 'every node is looked up before the first AssignToEntity'
+
+    # C6: a node with no Caption, MachineType or ObjectSubType, and a polling error with no
+    # Type, read the same way in both editions; the raw values are kept for the logic.
+    Reset-EvalFake
+    $script:E.Nodes['44'] = @{ Caption = $null; MachineType = $null; ObjectSubType = $null }
+    $script:E.Rules = @(@{ RuleID = 1; DisplayId = 'V-1'; Name = 'Rule 1'; Enabled = $true; DetailsUrl = 'https://orion.example.com/details/1'
+                           ConditionYAML = "!equals`nexpected: 1`nsource: !scm.registry`n" })
+    $script:E.Status = @{ '1' = 'Passed' }
+    $script:E.Times['44'] = [System.Collections.ArrayList]@('2026-12-07T04:13:59.1000000')
+    $script:E.Polling['44'] = @(@{ Type = $null; Message = $null })
+    $noneCsv = Join-Path $scratch 'none.csv'
+    $res = Invoke-Eval @{ Id = 12; NodeIds = @(44); WaitSeconds = 0; CsvPath = $noneCsv }
+    $expected = @(
+        'warning: node 44 (no caption) is polled over (none), not by an agent; on the server this tool was checked against, SCM left such nodes Unknown with the polling error "Agent missing"',
+        'evaluating SCM policy "Win 2022 STIG_v1" (PolicyID 12) on 1 node(s)',
+        '  node 44 (no caption) ((none), (none)): will be assigned',
+        'assigned PolicyID 12 to node 44 (no caption)',
+        'started the evaluation on node 44 (no caption)',
+        'not waiting (-Wait 0): the results below are from the previous evaluation, if any',
+        'node 44 (no caption): 1 passed, 0 failed, 0 unknown of 1 rule(s), evaluated 2026-12-07 04:13:59.100 (server time)',
+        '  registry checks: 1 passed, 0 failed, 0 unknown',
+        '  SCM polling error on this node: type (none)',
+        'SCM policy "Win 2022 STIG_v1": 1 node(s); 1 passed, 0 failed, 0 unknown',
+        "wrote ${noneCsv}: 1 rule result(s)")
+    Assert-Equal ($expected -join "`n") (@($evalOut) -join "`n") 'missing node fields read (no caption) and (none) in every line'
+    Assert-Equal '"44","(no caption)","1","V-1","Rule 1","registry","Passed","True","https://orion.example.com/details/1"' `
+        (([System.IO.File]::ReadAllText($noneCsv) -split "`r`n")[1]) 'the CSV Node column reads (no caption)'
+    Assert-True ($null -eq $res.Targets[0].MachineType -and $null -eq $res.Targets[0].ObjectSubType) 'the raw MachineType and ObjectSubType are kept'
+    # Empty text reads the same as null.
+    Reset-EvalFake
+    $script:E.Nodes['45'] = @{ Caption = ''; MachineType = ''; ObjectSubType = '' }
+    [void](Invoke-Eval @{ Id = 12; NodeIds = @(45); Plan = $true })
+    Assert-Equal ('warning: node 45 (no caption) is polled over (none), not by an agent; on the server this tool was checked against, SCM left such nodes Unknown with the polling error "Agent missing"|' +
+                  'evaluating SCM policy "Win 2022 STIG_v1" (PolicyID 12) on 1 node(s)|  node 45 (no caption) ((none), (none)): will be assigned|' +
+                  'dry run: nothing was assigned or evaluated') (@($evalOut) -join '|') 'empty node fields read like null ones'
 }
 finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
